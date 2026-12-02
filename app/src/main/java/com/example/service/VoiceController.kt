@@ -59,61 +59,72 @@ class VoiceController(context: Context) {
   private var onSpeechErrorCallback: ((message: String, retryable: Boolean) -> Unit)? = null
 
   init {
-    tts =
-      TextToSpeech(appContext) { status ->
-        if (status == TextToSpeech.SUCCESS) {
-          ttsReady = true
-          selectBestVoiceForLanguage(tts, VoiceLanguage.URDU, TtsVoiceStyle.FEMALE_BALANCED)
-          tts?.setOnUtteranceProgressListener(
-            object : UtteranceProgressListener() {
-              override fun onStart(utteranceId: String?) {
-                _isSpeaking.value = true
-              }
+    try {
+      tts =
+        TextToSpeech(appContext) { status ->
+          mainHandler.post {
+            val engine = tts
+            if (status == TextToSpeech.SUCCESS && engine != null) {
+              ttsReady = true
+              selectBestVoiceForLanguage(engine, VoiceLanguage.URDU, TtsVoiceStyle.FEMALE_BALANCED)
+              try {
+                engine.setOnUtteranceProgressListener(
+                  object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                      _isSpeaking.value = true
+                    }
 
-              override fun onDone(utteranceId: String?) {
-                _isSpeaking.value = false
-                if (utteranceId == activeUtteranceId) {
-                  val cb = onUtteranceDoneCallback
-                  onUtteranceDoneCallback = null
-                  if (cb != null) {
-                    mainHandler.post { cb.invoke() }
-                  }
-                }
-              }
+                    override fun onDone(utteranceId: String?) {
+                      _isSpeaking.value = false
+                      if (utteranceId == activeUtteranceId) {
+                        val cb = onUtteranceDoneCallback
+                        onUtteranceDoneCallback = null
+                        if (cb != null) {
+                          mainHandler.post { cb.invoke() }
+                        }
+                      }
+                    }
 
-              @Deprecated("Deprecated in Java")
-              override fun onError(utteranceId: String?) {
-                _isSpeaking.value = false
-                if (utteranceId == activeUtteranceId) {
-                  val cb = onUtteranceDoneCallback
-                  onUtteranceDoneCallback = null
-                  if (cb != null) {
-                    mainHandler.post { cb.invoke() }
-                  }
-                }
-              }
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                      _isSpeaking.value = false
+                      if (utteranceId == activeUtteranceId) {
+                        val cb = onUtteranceDoneCallback
+                        onUtteranceDoneCallback = null
+                        if (cb != null) {
+                          mainHandler.post { cb.invoke() }
+                        }
+                      }
+                    }
 
-              override fun onError(utteranceId: String?, errorCode: Int) {
-                _isSpeaking.value = false
-                if (utteranceId == activeUtteranceId) {
-                  val cb = onUtteranceDoneCallback
-                  onUtteranceDoneCallback = null
-                  if (cb != null) {
-                    mainHandler.post { cb.invoke() }
-                  }
-                }
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                      _isSpeaking.value = false
+                      if (utteranceId == activeUtteranceId) {
+                        val cb = onUtteranceDoneCallback
+                        onUtteranceDoneCallback = null
+                        if (cb != null) {
+                          mainHandler.post { cb.invoke() }
+                        }
+                      }
+                    }
+                  },
+                )
+              } catch (e: Exception) {
+                Log.w(TAG, "Failed to attach TTS utterance listener: ${e.message}")
               }
-            },
-          )
-          val queued = pendingSpeech
-          pendingSpeech = null
-          if (queued != null && !queued.muted) {
-            speakInternal(queued)
+              val queued = pendingSpeech
+              pendingSpeech = null
+              if (queued != null && !queued.muted) {
+                speakInternal(queued)
+              }
+            } else {
+              Log.w(TAG, "TextToSpeech init failed with status $status")
+            }
           }
-        } else {
-          Log.w(TAG, "TextToSpeech init failed with status $status")
         }
-      }
+    } catch (t: Throwable) {
+      Log.e(TAG, "Unable to create TextToSpeech engine: ${t.message}")
+    }
   }
 
   fun startListening(
@@ -344,7 +355,12 @@ class VoiceController(context: Context) {
             score
           }
         if (bestVoice != null && bestVoice.quality >= Voice.QUALITY_LOW) {
-          val res = engine.setVoice(bestVoice)
+          val res =
+            try {
+              engine.setVoice(bestVoice)
+            } catch (_: Exception) {
+              TextToSpeech.ERROR
+            }
           if (res == TextToSpeech.SUCCESS) return
         }
       }
@@ -364,12 +380,20 @@ class VoiceController(context: Context) {
           listOf(Locale.forLanguageTag("en-IN"), Locale.US)
       }
     for (loc in fallbackLocales) {
-      val res = engine.setLanguage(loc)
+      val res =
+        try {
+          engine.setLanguage(loc)
+        } catch (_: Exception) {
+          TextToSpeech.LANG_NOT_SUPPORTED
+        }
       if (res != TextToSpeech.LANG_MISSING_DATA && res != TextToSpeech.LANG_NOT_SUPPORTED) {
         return
       }
     }
-    engine.language = Locale.US
+    try {
+      engine.language = Locale.US
+    } catch (_: Exception) {
+    }
   }
 
   private fun speakInternal(req: PendingSpeech) {

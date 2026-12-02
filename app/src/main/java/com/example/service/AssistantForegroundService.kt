@@ -70,19 +70,41 @@ class AssistantForegroundService : Service() {
 
   private fun startForegroundCompat() {
     val notification = buildNotification()
+    val hasMicPermission =
+      androidx.core.content.ContextCompat.checkSelfPermission(
+        this,
+        android.Manifest.permission.RECORD_AUDIO,
+      ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !hasMicPermission) {
+      Log.w(TAG, "RECORD_AUDIO not granted; cannot start microphone foreground service on Android 14+.")
+      stopSelf()
+      return
+    }
+
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission) {
         startForeground(
           NOTIFICATION_ID,
           notification,
           ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
         )
-      } else {
+      } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
         startForeground(NOTIFICATION_ID, notification)
+      } else {
+        stopSelf()
       }
     } catch (e: Exception) {
-      Log.w(TAG, "Falling back to standard foreground start: ${e.message}")
-      startForeground(NOTIFICATION_ID, notification)
+      Log.w(TAG, "Foreground service start blocked (${e.javaClass.simpleName}): ${e.message}")
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        try {
+          startForeground(NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+          stopSelf()
+        }
+      } else {
+        stopSelf()
+      }
     }
   }
 
@@ -258,6 +280,15 @@ class AssistantForegroundService : Service() {
       try {
         if (!enabled) {
           context.stopService(Intent(context, AssistantForegroundService::class.java))
+          return
+        }
+        val hasMic =
+          androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            android.Manifest.permission.RECORD_AUDIO,
+          ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !hasMic) {
+          Log.w(TAG, "Skipping foreground service start until Microphone permission is granted.")
           return
         }
         val intent =

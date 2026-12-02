@@ -110,7 +110,10 @@ abstract class AmAiDatabase : RoomDatabase() {
               context.applicationContext,
               AmAiDatabase::class.java,
               "amai_local.db",
-            ).build().also { INSTANCE = it }
+            )
+              .fallbackToDestructiveMigration(true)
+              .build()
+              .also { INSTANCE = it }
         }
     }
   }

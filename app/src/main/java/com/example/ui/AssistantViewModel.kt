@@ -149,9 +149,17 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
   init {
     viewModelScope.launch {
-      val computedUid = LicenseManager.computeDeviceUid(appContext)
-      prefsRepository.ensureDeviceUidAndTrial(computedUid, System.currentTimeMillis())
-      repository.seedDefaultRoutinesIfEmpty()
+      try {
+        val computedUid = LicenseManager.computeDeviceUid(appContext)
+        prefsRepository.ensureDeviceUidAndTrial(computedUid, System.currentTimeMillis())
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to initialize preferences/UID on startup", e)
+      }
+      try {
+        repository.seedDefaultRoutinesIfEmpty()
+      } catch (e: Exception) {
+        Log.e(TAG, "Failed to seed default routines on startup", e)
+      }
       refreshDeviceStatus()
     }
     viewModelScope.launch {
@@ -163,15 +171,19 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun refreshDeviceStatus() {
-    _batteryStatus.value = commandExecutor.readBatteryStatus()
-    _permissions.value = commandExecutor.readPermissionSnapshot()
-    val prefs = preferences.value
-    if (prefs.backgroundServiceEnabled) {
-      AssistantForegroundService.syncService(
-        context = appContext,
-        enabled = true,
-        showOverlay = prefs.floatingOverlayEnabled && _permissions.value.overlayGranted,
-      )
+    try {
+      _batteryStatus.value = commandExecutor.readBatteryStatus()
+      _permissions.value = commandExecutor.readPermissionSnapshot()
+      val prefs = preferences.value
+      if (prefs.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
+        AssistantForegroundService.syncService(
+          context = appContext,
+          enabled = true,
+          showOverlay = prefs.floatingOverlayEnabled && _permissions.value.overlayGranted,
+        )
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "refreshDeviceStatus warning: ${e.message}")
     }
   }
 

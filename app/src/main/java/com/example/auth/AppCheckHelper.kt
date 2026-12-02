@@ -54,7 +54,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
         }
       }
     }
-  } catch (e: Exception) {
-    Log.w(TAG, "Skipping Firebase App Check init: ${e.message}")
+  } catch (t: Throwable) {
+    Log.w(TAG, "Skipping Firebase App Check init: ${t.message}")
   }
 }
