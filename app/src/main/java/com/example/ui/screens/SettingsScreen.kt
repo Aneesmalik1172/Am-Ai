@@ -80,9 +80,13 @@ import com.example.data.AssistantPreferences
 import com.example.data.PermissionStatusSnapshot
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
+import com.example.data.VoiceProvider
 import com.example.domain.LicenseDuration
 import com.example.domain.LicenseManager
 import com.example.domain.LicenseUiStatus
+import com.example.service.ActiveVoiceEngineMode
+import com.example.service.CloudVoiceService
+import com.example.service.VoiceEngineStatus
 import com.example.ui.AppUpdateUiState
 import com.example.ui.theme.AmberTrial
 import com.example.ui.theme.CrimsonAlert
@@ -103,9 +107,12 @@ fun SettingsScreen(
   permissions: PermissionStatusSnapshot,
   licenseStatus: LicenseUiStatus,
   usingGoogleTts: Boolean,
+  voiceEngineStatus: VoiceEngineStatus,
   appUpdateState: AppUpdateUiState,
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
+  onConfirmCustomVoiceKey: (VoiceProvider, String, String, (Boolean, String) -> Unit) -> Unit,
+  onRevertToLocalVoice: () -> Unit,
   onSelectMood: (AssistantMood) -> Unit,
   onUpdateVoiceLanguage: (VoiceLanguage) -> Unit,
   onUpdateTts: (Boolean, Float, Float, TtsVoiceStyle) -> Unit,
@@ -133,6 +140,13 @@ fun SettingsScreen(
   var apiKeyInput by remember(preferences.userApiKey) { mutableStateOf(preferences.userApiKey) }
   var apiKeyBusy by remember { mutableStateOf(false) }
   var apiKeyStatus by remember { mutableStateOf<String?>(null) }
+
+  var selectedVoiceProvider by remember(preferences.voiceProvider) { mutableStateOf(preferences.voiceProvider) }
+  var customVoiceKeyInput by remember(preferences.customVoiceApiKey) { mutableStateOf(preferences.customVoiceApiKey) }
+  var customVoiceIdInput by remember(preferences.customVoiceId) { mutableStateOf(preferences.customVoiceId) }
+  var voiceKeyBusy by remember { mutableStateOf(false) }
+  var voiceKeyFeedback by remember { mutableStateOf<String?>(null) }
+  var voiceKeySuccess by remember { mutableStateOf(false) }
 
   var moodDialogOpen by remember { mutableStateOf(false) }
 
@@ -429,6 +443,231 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth(),
           ) {
             Text("Install / Select Google HD Urdu Voice", color = Color.White)
+          }
+        }
+      }
+    }
+
+    SettingsSectionCard(title = "VOICE ENGINE & CUSTOM VOICE API KEY") {
+      val isCloudActive = voiceEngineStatus.mode == ActiveVoiceEngineMode.CLOUD_CUSTOM
+      val statusColor =
+        when {
+          voiceEngineStatus.fallbackActive -> AmberTrial
+          isCloudActive -> EmeraldAccent
+          else -> SkyCyan
+        }
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth().testTag("voice_engine_status_card"),
+      ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text =
+                when {
+                  isCloudActive -> "Active Engine: ${voiceEngineStatus.configuredProvider.label}"
+                  voiceEngineStatus.fallbackActive -> "Fallback Active: Local Device Voice"
+                  else -> "Active Engine: Local Device Voice"
+                },
+              style = MaterialTheme.typography.titleSmall,
+              color = statusColor,
+              fontWeight = FontWeight.Bold,
+            )
+            Text(
+              text = if (voiceEngineStatus.networkAvailable) "Online" else "Offline",
+              style = MaterialTheme.typography.labelSmall,
+              color = if (voiceEngineStatus.networkAvailable) EmeraldAccent else CrimsonAlert,
+              fontWeight = FontWeight.SemiBold,
+            )
+          }
+          Text(
+            text =
+              voiceEngineStatus.fallbackReason
+                ?: if (isCloudActive) {
+                  "Voice replies route through ${voiceEngineStatus.configuredProvider.label} with automatic local fallback."
+                } else {
+                  "Using built-in local voice. Add a custom voice API key below to route speech through a cloud voice service."
+                },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
+
+      Text(
+        text = "Select Voice Service",
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        VoiceProvider.entries.forEach { provider ->
+          val selected = selectedVoiceProvider == provider
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (selected) ElectricBlue else ObsidianBg,
+            border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
+            modifier =
+              Modifier
+                .clickable {
+                  selectedVoiceProvider = provider
+                  voiceKeyFeedback = null
+                }
+                .testTag("voice_provider_${provider.name.lowercase()}"),
+          ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+              Text(
+                text = provider.label,
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+              )
+              Text(
+                text = provider.subtitle,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (selected) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+      }
+
+      if (selectedVoiceProvider != VoiceProvider.LOCAL_DEFAULT) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+          OutlinedTextField(
+            value = customVoiceKeyInput,
+            onValueChange = { input ->
+              customVoiceKeyInput = input
+              voiceKeyFeedback = null
+              CloudVoiceService.inferProviderFromKey(input)?.let { inferred ->
+                if (inferred != selectedVoiceProvider) {
+                  selectedVoiceProvider = inferred
+                }
+              }
+            },
+            label = { Text("${selectedVoiceProvider.label} API Key") },
+            placeholder = {
+              Text(
+                when (selectedVoiceProvider) {
+                  VoiceProvider.OPENAI_TTS -> "sk-..."
+                  VoiceProvider.ELEVENLABS -> "sk_... or ElevenLabs key"
+                  VoiceProvider.GOOGLE_CLOUD_TTS -> "AIza..."
+                  VoiceProvider.LOCAL_DEFAULT -> ""
+                },
+              )
+            },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonCyan,
+                unfocusedBorderColor = ObsidianOutline,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+              ),
+            modifier = Modifier.weight(1f).testTag("settings_custom_voice_key_input"),
+          )
+          OutlinedButton(
+            onClick = {
+              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+              val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+              if (pasted.isNotEmpty()) {
+                customVoiceKeyInput = pasted
+                CloudVoiceService.inferProviderFromKey(pasted)?.let { selectedVoiceProvider = it }
+              }
+            },
+            border = BorderStroke(1.dp, ObsidianOutline),
+            modifier = Modifier.testTag("settings_custom_voice_key_paste"),
+          ) {
+            Icon(Icons.Filled.ContentPaste, contentDescription = "Paste voice API key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+          }
+        }
+
+        OutlinedTextField(
+          value = customVoiceIdInput,
+          onValueChange = {
+            customVoiceIdInput = it
+            voiceKeyFeedback = null
+          },
+          label = { Text("Voice ID / Name (optional)") },
+          placeholder = {
+            Text(
+              when (selectedVoiceProvider) {
+                VoiceProvider.OPENAI_TTS -> "Default: nova / onyx"
+                VoiceProvider.ELEVENLABS -> "Default: 21m00Tcm4TlvDq8ikWAM"
+                VoiceProvider.GOOGLE_CLOUD_TTS -> "Default: auto by language"
+                VoiceProvider.LOCAL_DEFAULT -> ""
+              },
+            )
+          },
+          singleLine = true,
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.fillMaxWidth().testTag("settings_custom_voice_id_input"),
+        )
+      }
+
+      if (!voiceKeyFeedback.isNullOrBlank()) {
+        Text(
+          text = voiceKeyFeedback.orEmpty(),
+          style = MaterialTheme.typography.bodySmall,
+          color = if (voiceKeySuccess) EmeraldAccent else CrimsonAlert,
+        )
+      }
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Button(
+          enabled = !voiceKeyBusy,
+          onClick = {
+            voiceKeyBusy = true
+            voiceKeyFeedback =
+              if (selectedVoiceProvider == VoiceProvider.LOCAL_DEFAULT) "Switching to local voice…"
+              else "Verifying ${selectedVoiceProvider.label} key…"
+            onConfirmCustomVoiceKey(selectedVoiceProvider, customVoiceKeyInput, customVoiceIdInput) { ok, msg ->
+              voiceKeyBusy = false
+              voiceKeySuccess = ok
+              voiceKeyFeedback = msg
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+          modifier = Modifier.weight(1f).testTag("settings_confirm_voice_key_button"),
+        ) {
+          if (voiceKeyBusy) {
+            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+          } else {
+            Text(
+              if (selectedVoiceProvider == VoiceProvider.LOCAL_DEFAULT) "Use Local Voice"
+              else "Confirm & Activate",
+            )
+          }
+        }
+        if (preferences.voiceProvider != VoiceProvider.LOCAL_DEFAULT || selectedVoiceProvider != VoiceProvider.LOCAL_DEFAULT) {
+          OutlinedButton(
+            enabled = !voiceKeyBusy,
+            onClick = {
+              selectedVoiceProvider = VoiceProvider.LOCAL_DEFAULT
+              voiceKeySuccess = true
+              voiceKeyFeedback = "Reverted to default local device voice."
+              onRevertToLocalVoice()
+            },
+            border = BorderStroke(1.dp, ObsidianOutline),
+            modifier = Modifier.testTag("settings_revert_local_voice_button"),
+          ) {
+            Text("Revert Local", color = SkyCyan)
           }
         }
       }

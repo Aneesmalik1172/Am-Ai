@@ -7,9 +7,13 @@ import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -23,15 +27,37 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
+import com.example.data.VoiceProvider
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 private const val TAG = "VoiceController"
 private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
+
+enum class ActiveVoiceEngineMode {
+  LOCAL_TTS,
+  CLOUD_CUSTOM,
+}
+
+data class VoiceEngineStatus(
+  val mode: ActiveVoiceEngineMode = ActiveVoiceEngineMode.LOCAL_TTS,
+  val configuredProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT,
+  val fallbackActive: Boolean = false,
+  val fallbackReason: String? = null,
+  val networkAvailable: Boolean = true,
+)
 
 private data class PendingSpeech(
   val text: String,
@@ -72,6 +98,25 @@ class VoiceController(context: Context) {
   private val _usingGoogleTts = MutableStateFlow(false)
   val usingGoogleTts: StateFlow<Boolean> = _usingGoogleTts.asStateFlow()
 
+  private val _engineStatus =
+    MutableStateFlow(
+      VoiceEngineStatus(networkAvailable = CloudVoiceService.hasActiveNetwork(appContext)),
+    )
+  val engineStatus: StateFlow<VoiceEngineStatus> = _engineStatus.asStateFlow()
+
+  private val voiceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+  @Volatile private var configuredProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT
+  @Volatile private var configuredApiKey: String = ""
+  @Volatile private var configuredVoiceId: String = ""
+  @Volatile private var cloudFallbackLocked: Boolean = false
+  @Volatile private var onAutoRevertCallback: ((reason: String, keyExpiredOrInvalid: Boolean) -> Unit)? = null
+
+  private var cloudSpeechJob: Job? = null
+  private var mediaPlayer: MediaPlayer? = null
+  private var activeCloudAudioFile: File? = null
+  private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+
   private var speechRecognizer: SpeechRecognizer? = null
   private var tts: TextToSpeech? = null
   @Volatile private var ttsReady = false
@@ -95,6 +140,137 @@ class VoiceController(context: Context) {
 
   init {
     initTtsEngine(preferredEngine = GOOGLE_TTS_ENGINE, allowDefaultFallback = true)
+    registerConnectivityMonitor()
+  }
+
+  fun setOnAutoRevertListener(listener: (reason: String, keyExpiredOrInvalid: Boolean) -> Unit) {
+    onAutoRevertCallback = listener
+  }
+
+  fun updateCustomVoiceConfig(
+    provider: VoiceProvider,
+    apiKey: String,
+    customVoiceId: String = "",
+  ) {
+    val cleanKey = apiKey.trim()
+    val cleanId = customVoiceId.trim()
+    val configChanged =
+      configuredProvider != provider || configuredApiKey != cleanKey || configuredVoiceId != cleanId
+    configuredProvider = provider
+    configuredApiKey = cleanKey
+    configuredVoiceId = cleanId
+    if (configChanged) {
+      cloudFallbackLocked = false
+    }
+
+    val networkOk = CloudVoiceService.hasActiveNetwork(appContext)
+    if (provider != VoiceProvider.LOCAL_DEFAULT && cleanKey.isNotBlank() && !cloudFallbackLocked) {
+      if (networkOk) {
+        _engineStatus.value =
+          VoiceEngineStatus(
+            mode = ActiveVoiceEngineMode.CLOUD_CUSTOM,
+            configuredProvider = provider,
+            fallbackActive = false,
+            fallbackReason = null,
+            networkAvailable = true,
+          )
+      } else {
+        _engineStatus.value =
+          VoiceEngineStatus(
+            mode = ActiveVoiceEngineMode.LOCAL_TTS,
+            configuredProvider = provider,
+            fallbackActive = true,
+            fallbackReason = "Offline — using local device voice until connection returns",
+            networkAvailable = false,
+          )
+      }
+    } else if (provider == VoiceProvider.LOCAL_DEFAULT || cleanKey.isBlank()) {
+      _engineStatus.value =
+        VoiceEngineStatus(
+          mode = ActiveVoiceEngineMode.LOCAL_TTS,
+          configuredProvider = VoiceProvider.LOCAL_DEFAULT,
+          fallbackActive = false,
+          fallbackReason = null,
+          networkAvailable = networkOk,
+        )
+    }
+  }
+
+  private fun registerConnectivityMonitor() {
+    try {
+      val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+      val cb =
+        object : ConnectivityManager.NetworkCallback() {
+          override fun onAvailable(network: Network) {
+            mainHandler.post {
+              val current = _engineStatus.value
+              if (!cloudFallbackLocked &&
+                configuredProvider != VoiceProvider.LOCAL_DEFAULT &&
+                configuredApiKey.isNotBlank()
+              ) {
+                _engineStatus.value =
+                  current.copy(
+                    mode = ActiveVoiceEngineMode.CLOUD_CUSTOM,
+                    fallbackActive = false,
+                    fallbackReason = null,
+                    networkAvailable = true,
+                  )
+              } else {
+                _engineStatus.value = current.copy(networkAvailable = true)
+              }
+            }
+          }
+
+          override fun onLost(network: Network) {
+            mainHandler.post {
+              val stillOnline = CloudVoiceService.hasActiveNetwork(appContext)
+              if (!stillOnline) {
+                val current = _engineStatus.value
+                if (configuredProvider != VoiceProvider.LOCAL_DEFAULT && configuredApiKey.isNotBlank()) {
+                  _engineStatus.value =
+                    current.copy(
+                      mode = ActiveVoiceEngineMode.LOCAL_TTS,
+                      fallbackActive = true,
+                      fallbackReason = "Network lost — automatically reverted to local voice",
+                      networkAvailable = false,
+                    )
+                } else {
+                  _engineStatus.value = current.copy(networkAvailable = false)
+                }
+              }
+            }
+          }
+        }
+      connectivityCallback = cb
+      cm.registerDefaultNetworkCallback(cb)
+    } catch (t: Throwable) {
+      Log.w(TAG, "Connectivity monitor registration skipped: ${t.message}")
+    }
+  }
+
+  private fun shouldUseCloudVoice(): Boolean {
+    return !cloudFallbackLocked &&
+      configuredProvider != VoiceProvider.LOCAL_DEFAULT &&
+      configuredApiKey.isNotBlank() &&
+      CloudVoiceService.hasActiveNetwork(appContext)
+  }
+
+  private fun revertToLocalFallback(reason: String, keyExpiredOrInvalid: Boolean) {
+    if (keyExpiredOrInvalid) {
+      cloudFallbackLocked = true
+    }
+    _engineStatus.value =
+      VoiceEngineStatus(
+        mode = ActiveVoiceEngineMode.LOCAL_TTS,
+        configuredProvider = if (keyExpiredOrInvalid) VoiceProvider.LOCAL_DEFAULT else configuredProvider,
+        fallbackActive = true,
+        fallbackReason = reason,
+        networkAvailable = CloudVoiceService.hasActiveNetwork(appContext),
+      )
+    val listener = onAutoRevertCallback
+    if (listener != null) {
+      mainHandler.post { listener.invoke(reason, keyExpiredOrInvalid) }
+    }
   }
 
   private fun initTtsEngine(preferredEngine: String?, allowDefaultFallback: Boolean) {
@@ -405,11 +581,159 @@ class VoiceController(context: Context) {
     streamFinished = false
     lastQueuedStreamUtteranceId = null
     val request = PendingSpeech(text, language, speed, pitch, voiceStyle, muted, onDone, onBargeIn)
+    if (shouldUseCloudVoice()) {
+      speakViaCloudWithFallback(request)
+      return
+    }
+    speakViaLocalTts(request)
+  }
+
+  private fun speakViaLocalTts(request: PendingSpeech) {
     if (!ttsReady) {
       pendingSpeech = request
       return
     }
     speakInternal(request)
+  }
+
+  private fun speakViaCloudWithFallback(request: PendingSpeech) {
+    val cleanText = cleanTextForTts(request.text)
+    if (cleanText.isEmpty()) {
+      request.onDone?.invoke()
+      return
+    }
+    stopCloudPlaybackOnly()
+    val provider = configuredProvider
+    val apiKey = configuredApiKey
+    val voiceId = configuredVoiceId
+
+    cloudSpeechJob =
+      voiceScope.launch {
+        var tempFile: File? = null
+        try {
+          _isSpeaking.value = true
+          tempFile =
+            CloudVoiceService.synthesizeToAudioFile(
+              context = appContext,
+              provider = provider,
+              apiKey = apiKey,
+              text = cleanText,
+              language = request.language,
+              speed = request.speed,
+              voiceStyle = request.voiceStyle,
+              customVoiceId = voiceId,
+            )
+          playCloudAudioFile(
+            file = tempFile,
+            request = request,
+          )
+        } catch (e: CancellationException) {
+          tempFile?.delete()
+          throw e
+        } catch (t: Throwable) {
+          tempFile?.delete()
+          val cloudErr = t as? CloudVoiceException
+          val isExpiredOrInvalid = cloudErr?.isAuthOrExpired == true
+          val reason =
+            when {
+              isExpiredOrInvalid -> "${provider.label} key failed or expired (${cloudErr.message ?: "unauthorized"})"
+              cloudErr?.isConnectivityIssue == true -> "Voice API unreachable — reverted to local voice"
+              else -> "${provider.label} unavailable — reverted to local voice"
+            }
+          Log.w(TAG, "Cloud TTS failed, falling back to local voice: ${t.message}")
+          _isSpeaking.value = false
+          revertToLocalFallback(reason = reason, keyExpiredOrInvalid = isExpiredOrInvalid)
+          speakViaLocalTts(request)
+        }
+      }
+  }
+
+  private fun playCloudAudioFile(
+    file: File,
+    request: PendingSpeech,
+  ) {
+    try {
+      stopCloudPlayerResources()
+      activeCloudAudioFile = file
+      onUtteranceDoneCallback = request.onDone
+      onBargeInCallback = request.onBargeIn
+
+      val player =
+        MediaPlayer().apply {
+          setAudioAttributes(
+            AudioAttributes.Builder()
+              .setUsage(AudioAttributes.USAGE_ASSISTANT)
+              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+              .build(),
+          )
+          setDataSource(file.absolutePath)
+          setOnPreparedListener { mp ->
+            _isSpeaking.value = true
+            mp.start()
+            startBargeInMonitor(request.onBargeIn)
+          }
+          setOnCompletionListener {
+            stopBargeInMonitor()
+            stopCloudPlayerResources()
+            _isSpeaking.value = false
+            val cb = onUtteranceDoneCallback
+            onUtteranceDoneCallback = null
+            onBargeInCallback = null
+            cb?.invoke()
+          }
+          setOnErrorListener { _, what, extra ->
+            Log.w(TAG, "Cloud MediaPlayer error ($what/$extra), falling back to local TTS")
+            stopBargeInMonitor()
+            stopCloudPlayerResources()
+            _isSpeaking.value = false
+            revertToLocalFallback(
+              reason = "Cloud audio playback error — reverted to local voice",
+              keyExpiredOrInvalid = false,
+            )
+            speakViaLocalTts(request)
+            true
+          }
+          prepareAsync()
+        }
+      mediaPlayer = player
+    } catch (t: Throwable) {
+      stopBargeInMonitor()
+      stopCloudPlayerResources()
+      _isSpeaking.value = false
+      Log.w(TAG, "Failed to start cloud MediaPlayer, falling back to local TTS: ${t.message}")
+      revertToLocalFallback(
+        reason = "Cloud audio error — reverted to local voice",
+        keyExpiredOrInvalid = false,
+      )
+      speakViaLocalTts(request)
+    }
+  }
+
+  private fun stopCloudPlaybackOnly() {
+    cloudSpeechJob?.cancel()
+    cloudSpeechJob = null
+    stopCloudPlayerResources()
+  }
+
+  private fun stopCloudPlayerResources() {
+    try {
+      mediaPlayer?.setOnPreparedListener(null)
+      mediaPlayer?.setOnCompletionListener(null)
+      mediaPlayer?.setOnErrorListener(null)
+      if (mediaPlayer?.isPlaying == true) {
+        mediaPlayer?.stop()
+      }
+      mediaPlayer?.release()
+    } catch (_: Exception) {
+    } finally {
+      mediaPlayer = null
+    }
+    try {
+      activeCloudAudioFile?.delete()
+    } catch (_: Exception) {
+    } finally {
+      activeCloudAudioFile = null
+    }
   }
 
   fun beginStreamingSpeech(
@@ -421,6 +745,7 @@ class VoiceController(context: Context) {
     onBargeIn: (() -> Unit)? = null,
   ) {
     stopBargeInMonitor()
+    stopCloudPlaybackOnly()
     activeUtteranceId = null
     onUtteranceDoneCallback = null
     onBargeInCallback = onBargeIn
@@ -429,7 +754,7 @@ class VoiceController(context: Context) {
     lastQueuedStreamUtteranceId = null
     activeStreamConfig = StreamSessionConfig(language, speed, pitch, voiceStyle, muted, onBargeIn)
 
-    if (!muted && ttsReady) {
+    if (!muted && !shouldUseCloudVoice() && ttsReady) {
       tts?.let { engine ->
         selectBestVoiceForLanguage(engine, language, voiceStyle)
         applyTtsCadence(engine, speed, pitch, voiceStyle)
@@ -439,7 +764,10 @@ class VoiceController(context: Context) {
 
   fun enqueueStreamingSentence(rawSentence: String) {
     val cfg = activeStreamConfig ?: return
-    if (cfg.muted || !ttsReady) return
+    if (cfg.muted) return
+    // When custom cloud voice is active, defer to finishStreamingSpeech to synthesize the complete response cleanly.
+    if (shouldUseCloudVoice()) return
+    if (!ttsReady) return
     val clean = cleanTextForTts(rawSentence)
     if (clean.isBlank()) return
     val engine = tts ?: return
@@ -464,7 +792,29 @@ class VoiceController(context: Context) {
 
   fun finishStreamingSpeech(fallbackFullText: String, onDone: (() -> Unit)? = null) {
     val cfg = activeStreamConfig
-    if (cfg == null || cfg.muted || !ttsReady) {
+    if (cfg == null || cfg.muted) {
+      activeStreamConfig = null
+      stopBargeInMonitor()
+      _isSpeaking.value = false
+      onDone?.invoke()
+      return
+    }
+
+    if (shouldUseCloudVoice()) {
+      speak(
+        text = fallbackFullText,
+        language = cfg.language,
+        speed = cfg.speed,
+        pitch = cfg.pitch,
+        voiceStyle = cfg.voiceStyle,
+        muted = cfg.muted,
+        onDone = onDone,
+        onBargeIn = cfg.onBargeIn,
+      )
+      return
+    }
+
+    if (!ttsReady) {
       activeStreamConfig = null
       stopBargeInMonitor()
       _isSpeaking.value = false
@@ -774,6 +1124,7 @@ class VoiceController(context: Context) {
 
   fun stopSpeaking() {
     stopBargeInMonitor()
+    stopCloudPlaybackOnly()
     pendingSpeech = null
     activeStreamConfig = null
     streamFinished = false
@@ -790,12 +1141,23 @@ class VoiceController(context: Context) {
 
   fun release() {
     stopBargeInMonitor()
+    stopCloudPlaybackOnly()
     pendingListenRunnable?.let { mainHandler.removeCallbacks(it) }
     pendingListenRunnable = null
     pendingSpeech = null
     activeStreamConfig = null
     onUtteranceDoneCallback = null
     onBargeInCallback = null
+    onAutoRevertCallback = null
+    try {
+      connectivityCallback?.let { cb ->
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        cm?.unregisterNetworkCallback(cb)
+      }
+      connectivityCallback = null
+    } catch (_: Exception) {
+    }
+    voiceScope.cancel()
     try {
       speechRecognizer?.destroy()
       speechRecognizer = null

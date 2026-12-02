@@ -148,6 +148,13 @@ enum class TtsVoiceStyle(val label: String) {
   MALE_DEEP("Male · Deep"),
 }
 
+enum class VoiceProvider(val label: String, val subtitle: String) {
+  LOCAL_DEFAULT("Local Voice", "Built-in offline/Google device TTS"),
+  OPENAI_TTS("OpenAI TTS", "HD neural voice (sk-...)"),
+  ELEVENLABS("ElevenLabs", "Ultra-natural neural voice"),
+  GOOGLE_CLOUD_TTS("Google Cloud", "Neural2 / WaveNet (AIza...)"),
+}
+
 const val DEFAULT_GITHUB_REPO_SLUG = "Aneesmalik1172/Am-Ai"
 
 data class AssistantPreferences(
@@ -159,6 +166,9 @@ data class AssistantPreferences(
   val ttsSpeed: Float = 1.0f,
   val ttsPitch: Float = 1.0f,
   val ttsVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.FEMALE_BALANCED,
+  val voiceProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT,
+  val customVoiceApiKey: String = "",
+  val customVoiceId: String = "",
   val handsFreeAutoListen: Boolean = true,
   val backgroundServiceEnabled: Boolean = false,
   val floatingOverlayEnabled: Boolean = false,
@@ -188,6 +198,9 @@ class PreferencesRepository(private val context: Context) {
   private val ttsSpeedKey = floatPreferencesKey("tts_speed")
   private val ttsPitchKey = floatPreferencesKey("tts_pitch")
   private val ttsVoiceStyleKey = stringPreferencesKey("tts_voice_style")
+  private val voiceProviderKey = stringPreferencesKey("voice_provider")
+  private val customVoiceApiKeyPref = stringPreferencesKey("custom_voice_api_key")
+  private val customVoiceIdKey = stringPreferencesKey("custom_voice_id")
   private val handsFreeKey = booleanPreferencesKey("hands_free_auto_listen")
   private val bgServiceKey = booleanPreferencesKey("bg_service_enabled")
   private val overlayKey = booleanPreferencesKey("floating_overlay_enabled")
@@ -226,6 +239,11 @@ class PreferencesRepository(private val context: Context) {
         ttsVoiceStyle =
           enumValues<TtsVoiceStyle>().firstOrNull { it.name == prefs[ttsVoiceStyleKey] }
             ?: TtsVoiceStyle.FEMALE_BALANCED,
+        voiceProvider =
+          enumValues<VoiceProvider>().firstOrNull { it.name == prefs[voiceProviderKey] }
+            ?: VoiceProvider.LOCAL_DEFAULT,
+        customVoiceApiKey = prefs[customVoiceApiKeyPref] ?: "",
+        customVoiceId = prefs[customVoiceIdKey] ?: "",
         handsFreeAutoListen = prefs[handsFreeKey] ?: true,
         backgroundServiceEnabled = prefs[bgServiceKey] ?: false,
         floatingOverlayEnabled = prefs[overlayKey] ?: false,
@@ -296,6 +314,24 @@ class PreferencesRepository(private val context: Context) {
 
   suspend fun setTtsMuted(muted: Boolean) {
     context.applicationContext.amaiDataStore.edit { prefs -> prefs[ttsMutedKey] = muted }
+  }
+
+  suspend fun updateCustomVoiceConfig(
+    provider: VoiceProvider,
+    apiKey: String,
+    voiceId: String = "",
+  ) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[voiceProviderKey] = provider.name
+      prefs[customVoiceApiKeyPref] = apiKey.trim()
+      prefs[customVoiceIdKey] = voiceId.trim()
+    }
+  }
+
+  suspend fun revertToLocalVoice() {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[voiceProviderKey] = VoiceProvider.LOCAL_DEFAULT.name
+    }
   }
 
   suspend fun setHandsFreeAutoListen(enabled: Boolean) {

@@ -172,6 +172,7 @@ fun AmAiApp(
   val isGenerating by vm.isGenerating.collectAsStateWithLifecycle()
   val voiceAmplitude by vm.voiceAmplitude.collectAsStateWithLifecycle()
   val usingGoogleTts by vm.usingGoogleTts.collectAsStateWithLifecycle()
+  val voiceEngineStatus by vm.voiceEngineStatus.collectAsStateWithLifecycle()
   val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
   val capturedNotifications by vm.capturedNotifications.collectAsStateWithLifecycle()
   val streamingReply by vm.streamingReply.collectAsStateWithLifecycle()
@@ -586,9 +587,12 @@ fun AmAiApp(
               permissions = permissions,
               licenseStatus = licenseStatus,
               usingGoogleTts = usingGoogleTts,
+              voiceEngineStatus = voiceEngineStatus,
               appUpdateState = appUpdateState,
               onSaveIdentity = vm::updateIdentity,
               onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
+              onConfirmCustomVoiceKey = vm::confirmCustomVoiceApiKey,
+              onRevertToLocalVoice = vm::revertToLocalVoice,
               onSelectMood = vm::updateMood,
               onUpdateVoiceLanguage = vm::updateVoiceLanguage,
               onUpdateTts = vm::updateTtsSettings,

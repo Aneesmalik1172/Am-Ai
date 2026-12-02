@@ -24,6 +24,7 @@ import com.example.data.PreferencesRepository
 import com.example.data.RoutineCommandType
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
+import com.example.data.VoiceProvider
 import com.example.data.VoiceRoutine
 import com.example.domain.DeviceAction
 import com.example.domain.DeviceCommandParser
@@ -32,8 +33,10 @@ import com.example.domain.LicenseUiStatus
 import com.example.domain.LicenseVerificationResult
 import com.example.domain.SystemPanelType
 import com.example.service.AssistantForegroundService
+import com.example.service.CloudVoiceService
 import com.example.service.DeviceCommandExecutor
 import com.example.service.VoiceController
+import com.example.service.VoiceEngineStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -45,7 +48,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -128,6 +133,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   val partialTranscript: StateFlow<String> = voiceController.partialTranscript
   val voiceAmplitude: StateFlow<Float> = voiceController.voiceAmplitude
   val usingGoogleTts: StateFlow<Boolean> = voiceController.usingGoogleTts
+  val voiceEngineStatus: StateFlow<VoiceEngineStatus> = voiceController.engineStatus
   val capturedNotifications = com.example.service.AmNotificationListenerService.notifications
   val accessibilityConnected = com.example.service.AmAccessibilityService.isConnected
 
@@ -205,6 +211,26 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         delay(1_000L)
         _nowMs.value = System.currentTimeMillis()
       }
+    }
+    voiceController.setOnAutoRevertListener { reason, keyExpiredOrInvalid ->
+      _statusBanner.value = reason
+      if (keyExpiredOrInvalid) {
+        viewModelScope.launch {
+          prefsRepository.revertToLocalVoice()
+        }
+      }
+    }
+    viewModelScope.launch {
+      prefsRepository.preferences
+        .map { Triple(it.voiceProvider, it.customVoiceApiKey, it.customVoiceId) }
+        .distinctUntilChanged()
+        .collect { (provider, key, voiceId) ->
+          voiceController.updateCustomVoiceConfig(
+            provider = provider,
+            apiKey = key,
+            customVoiceId = voiceId,
+          )
+        }
     }
   }
 
@@ -775,6 +801,60 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun updateTtsSettings(muted: Boolean, speed: Float, pitch: Float, style: TtsVoiceStyle) {
     viewModelScope.launch { prefsRepository.updateTtsSettings(muted, speed, pitch, style) }
+  }
+
+  fun confirmCustomVoiceApiKey(
+    provider: VoiceProvider,
+    apiKey: String,
+    customVoiceId: String = "",
+    onResult: (Boolean, String) -> Unit,
+  ) {
+    if (provider == VoiceProvider.LOCAL_DEFAULT) {
+      viewModelScope.launch {
+        prefsRepository.revertToLocalVoice()
+        voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
+        _statusBanner.value = "Audio engine switched to Local Device Voice."
+        onResult(true, "Local device voice is now active.")
+      }
+      return
+    }
+    val cleanKey = apiKey.trim()
+    val cleanVoiceId = customVoiceId.trim()
+    if (cleanKey.isEmpty()) {
+      onResult(false, "Please enter a custom ${provider.label} API key first.")
+      return
+    }
+    viewModelScope.launch {
+      val result =
+        CloudVoiceService.verifyVoiceApiKey(
+          context = appContext,
+          provider = provider,
+          apiKey = cleanKey,
+          customVoiceId = cleanVoiceId,
+        )
+      if (result.isSuccess) {
+        val msg = result.getOrDefault("${provider.label} voice activated.")
+        prefsRepository.updateCustomVoiceConfig(provider, cleanKey, cleanVoiceId)
+        voiceController.updateCustomVoiceConfig(provider, cleanKey, cleanVoiceId)
+        _statusBanner.value = msg
+        onResult(true, msg)
+      } else {
+        prefsRepository.revertToLocalVoice()
+        voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
+        val err =
+          result.exceptionOrNull()?.localizedMessage
+            ?: "Custom voice API key verification failed. Reverted to local voice."
+        onResult(false, "$err Reverted to default local voice.")
+      }
+    }
+  }
+
+  fun revertToLocalVoice() {
+    viewModelScope.launch {
+      prefsRepository.revertToLocalVoice()
+      voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
+      _statusBanner.value = "Audio engine reverted to Local Device Voice."
+    }
   }
 
   fun toggleTtsMuted() {
