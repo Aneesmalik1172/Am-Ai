@@ -101,8 +101,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
   val partialTranscript: StateFlow<String> = voiceController.partialTranscript
   val voiceAmplitude: StateFlow<Float> = voiceController.voiceAmplitude
+  val usingGoogleTts: StateFlow<Boolean> = voiceController.usingGoogleTts
   val capturedNotifications = com.example.service.AmNotificationListenerService.notifications
   val accessibilityConnected = com.example.service.AmAccessibilityService.isConnected
+
+  fun openGoogleUrduVoiceInstaller() {
+    voiceController.openGoogleUrduVoiceInstaller()
+  }
 
   private val _batteryStatus = MutableStateFlow(commandExecutor.readBatteryStatus())
   val batteryStatus: StateFlow<BatteryStatus> = _batteryStatus.asStateFlow()
@@ -216,10 +221,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
       },
       onError = { msg, retryable ->
-        if (retryable && handsFreeSessionActive && consecutiveIdleRetries < 8) {
+        if (retryable && handsFreeSessionActive && _permissions.value.microphoneGranted) {
           consecutiveIdleRetries++
+          val backoffMs = if (consecutiveIdleRetries <= 3) 300L else 950L
           viewModelScope.launch {
-            delay(450L)
+            delay(backoffMs)
             if (handsFreeSessionActive && !_isGenerating.value && !voiceController.isSpeaking.value) {
               startVoiceCapture(resetRetries = false)
             }
@@ -232,6 +238,23 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
       },
     )
+  }
+
+  fun resumeHandsFreeIfNeeded() {
+    refreshDeviceStatus()
+    val prefs = preferences.value
+    if (
+      prefs.onboardingCompleted &&
+        prefs.handsFreeAutoListen &&
+        sessionGreetingPlayed &&
+        _permissions.value.microphoneGranted &&
+        !voiceController.isListening.value &&
+        !voiceController.isSpeaking.value &&
+        !_isGenerating.value
+    ) {
+      handsFreeSessionActive = true
+      startVoiceCapture(resetRetries = true)
+    }
   }
 
   fun stopVoiceCapture() {
@@ -260,7 +283,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       val greeting =
         when (prefs.voiceLanguage) {
           VoiceLanguage.URDU ->
-            "السلام علیکم ${prefs.userName}۔ میں آپ کا اے آئی اسسٹنٹ ${prefs.assistantName} ہوں۔ بتائیں میں آپ کی کیا مدد کر سکتا ہوں؟"
+            "السلام علیکم ${prefs.userName}۔ میں آپ کا اسسٹنٹ ${prefs.assistantName} ہوں۔ بتائیں، میں آپ کے لیے کیا کروں؟"
           VoiceLanguage.HINDI ->
             "नमस्ते ${prefs.userName}। मैं आपका एआई असिस्टेंट ${prefs.assistantName} हूँ। बताइए मैं आपकी क्या मदद कर सकता हूँ?"
           VoiceLanguage.ARABIC ->
@@ -279,6 +302,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         voiceStyle = prefs.ttsVoiceStyle,
         muted = prefs.ttsMuted,
         onDone = {
+          if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+            startVoiceCapture()
+          }
+        },
+        onBargeIn = {
           if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
             startVoiceCapture()
           }
@@ -335,9 +363,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       _streamingReply.value = ""
 
       val prefs = preferences.value
-      var actionLabel = ""
-      var actionNote: String? = null
+      val labelList = mutableListOf<String>()
+      val noteList = mutableListOf<String>()
       var shouldMoveToBackground = false
+      var launchedExternalActivity = false
       var shouldPauseHandsFree = false
 
       val matchedRoutine =
@@ -349,11 +378,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
       if (matchedRoutine != null) {
         val result = executeRoutineInternal(matchedRoutine)
-        actionLabel = result.first
-        actionNote = result.second
+        labelList.add(result.first)
+        noteList.add(result.second)
       } else {
-        val parsedAction = DeviceCommandParser.parse(input)
-        if (parsedAction != null) {
+        val parsedActions = DeviceCommandParser.parseAll(input)
+        for (parsedAction in parsedActions) {
           when (parsedAction) {
             is DeviceAction.RememberFact -> {
               repository.addMemory(
@@ -380,14 +409,25 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
               shouldPauseHandsFree = true
               handsFreeSessionActive = false
             }
+            is DeviceAction.OpenApp,
+            is DeviceAction.SendWhatsAppDraft,
+            is DeviceAction.SendSmsDraft,
+            is DeviceAction.CallContact,
+            is DeviceAction.WebSearch,
+            is DeviceAction.OpenSystemPanel,
+            is DeviceAction.SetAlarm,
+            is DeviceAction.SetTimer,
+            is DeviceAction.AddCalendarEvent, -> {
+              launchedExternalActivity = true
+            }
             else -> Unit
           }
           val exec = commandExecutor.execute(parsedAction)
-          actionLabel = exec.actionLabel
-          actionNote = exec.assistantNote
-          if (exec.handled) {
-            _statusBanner.value = exec.actionLabel
-          }
+          if (exec.actionLabel.isNotBlank()) labelList.add(exec.actionLabel)
+          if (exec.assistantNote.isNotBlank()) noteList.add(exec.assistantNote)
+        }
+        if (labelList.isNotEmpty()) {
+          _statusBanner.value = labelList.joinToString(" · ")
         }
       }
 
@@ -395,9 +435,28 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         handsFreeSessionActive = false
       }
 
+      val actionLabel = labelList.joinToString(" · ")
+      val actionNote = noteList.joinToString(" ").ifBlank { null }
+
       repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
 
+      val continueListening =
+        fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree && !shouldMoveToBackground
+      voiceController.beginStreamingSpeech(
+        language = prefs.voiceLanguage,
+        speed = prefs.ttsSpeed,
+        pitch = prefs.ttsPitch,
+        voiceStyle = prefs.ttsVoiceStyle,
+        muted = prefs.ttsMuted,
+        onBargeIn = {
+          if (prefs.handsFreeAutoListen && !shouldMoveToBackground && _permissions.value.microphoneGranted) {
+            startVoiceCapture()
+          }
+        },
+      )
+
       val buffer = StringBuilder()
+      var spokenOffset = 0
       try {
         geminiService
           .streamAssistantReply(
@@ -417,52 +476,89 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             buffer.clear()
             buffer.append(accumulated)
             _streamingReply.value = accumulated
+
+            // Speak each finished sentence immediately instead of buffering whole reply
+            var scanFrom = spokenOffset
+            while (scanFrom < accumulated.length) {
+              val nextBreak = findSentenceBoundary(accumulated, scanFrom)
+              if (nextBreak < 0) break
+              val sentence = accumulated.substring(spokenOffset, nextBreak + 1).trim()
+              if (sentence.isNotEmpty()) {
+                voiceController.enqueueStreamingSentence(sentence)
+              }
+              spokenOffset = nextBreak + 1
+              scanFrom = spokenOffset
+            }
           }
 
         val finalReply = buffer.toString().trim()
         if (finalReply.isNotEmpty()) {
+          if (spokenOffset < finalReply.length) {
+            val tail = finalReply.substring(spokenOffset).trim()
+            if (tail.isNotEmpty()) {
+              voiceController.enqueueStreamingSentence(tail)
+            }
+          }
           repository.addMessage(
             role = MessageRole.ASSISTANT,
             text = finalReply,
             actionLabel = actionLabel,
           )
-          val continueListening =
-            fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree && !shouldMoveToBackground
-          voiceController.speak(
-            text = finalReply,
-            language = prefs.voiceLanguage,
-            speed = prefs.ttsSpeed,
-            pitch = prefs.ttsPitch,
-            voiceStyle = prefs.ttsVoiceStyle,
-            muted = prefs.ttsMuted,
-            onDone = {
-              if (shouldMoveToBackground) {
-                _moveToBackgroundSignal.tryEmit(Unit)
-              } else if (continueListening && handsFreeSessionActive && _permissions.value.microphoneGranted) {
-                startVoiceCapture()
-              }
-            },
-          )
-          if (shouldMoveToBackground && prefs.ttsMuted) {
-            _moveToBackgroundSignal.tryEmit(Unit)
+          voiceController.finishStreamingSpeech(fallbackFullText = finalReply) {
+            if (shouldMoveToBackground && !launchedExternalActivity) {
+              _moveToBackgroundSignal.tryEmit(Unit)
+            } else if (continueListening && handsFreeSessionActive && _permissions.value.microphoneGranted) {
+              startVoiceCapture()
+            }
           }
         } else {
+          voiceController.finishStreamingSpeech(fallbackFullText = "")
           _aiError.value = "Assistant returned an empty response."
+          if (continueListening && _permissions.value.microphoneGranted) {
+            delay(800L)
+            if (handsFreeSessionActive && !voiceController.isSpeaking.value) startVoiceCapture()
+          }
         }
       } catch (e: TimeoutCancellationException) {
         Log.e(TAG, "AI streaming timed out", e)
+        voiceController.finishStreamingSpeech(fallbackFullText = "")
         _aiError.value = "Request timed out after 60 seconds. Please try again."
+        if (continueListening && _permissions.value.microphoneGranted) {
+          delay(1200L)
+          if (handsFreeSessionActive) startVoiceCapture()
+        }
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
         Log.e(TAG, "AI assistant error", e)
+        voiceController.finishStreamingSpeech(fallbackFullText = "")
         _aiError.value = e.localizedMessage ?: "Assistant failed to generate a reply."
+        if (continueListening && _permissions.value.microphoneGranted) {
+          delay(1200L)
+          if (handsFreeSessionActive) startVoiceCapture()
+        }
       } finally {
         _streamingReply.value = null
         _isGenerating.value = false
         refreshDeviceStatus()
       }
     }
+  }
+
+  private fun findSentenceBoundary(text: String, startIndex: Int): Int {
+    val span = text.length - startIndex
+    for (i in startIndex until text.length) {
+      val ch = text[i]
+      val isStrongEnd = ch == '۔' || ch == '؟' || ch == '?' || ch == '!' || ch == '\n'
+      val isPeriodEnd =
+        ch == '.' &&
+          !(i > 0 && i + 1 < text.length && text[i - 1].isDigit() && text[i + 1].isDigit())
+      val isLongCommaPause = (ch == '،' || ch == ',') && (i - startIndex) >= 50
+      if ((isStrongEnd || isPeriodEnd || isLongCommaPause) && (i - startIndex >= 10 || span > 12)) {
+        return i
+      }
+    }
+    return -1
   }
 
   private fun executeRoutineInternal(routine: VoiceRoutine): Pair<String, String> {

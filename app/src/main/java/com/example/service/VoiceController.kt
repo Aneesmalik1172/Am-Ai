@@ -1,8 +1,15 @@
 package com.example.service
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -13,14 +20,18 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 private const val TAG = "VoiceController"
+private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
 
 private data class PendingSpeech(
   val text: String,
@@ -30,6 +41,16 @@ private data class PendingSpeech(
   val voiceStyle: TtsVoiceStyle,
   val muted: Boolean,
   val onDone: (() -> Unit)? = null,
+  val onBargeIn: (() -> Unit)? = null,
+)
+
+private data class StreamSessionConfig(
+  val language: VoiceLanguage,
+  val speed: Float,
+  val pitch: Float,
+  val voiceStyle: TtsVoiceStyle,
+  val muted: Boolean,
+  val onBargeIn: (() -> Unit)? = null,
 )
 
 class VoiceController(context: Context) {
@@ -48,93 +69,148 @@ class VoiceController(context: Context) {
   private val _voiceAmplitude = MutableStateFlow(0f)
   val voiceAmplitude: StateFlow<Float> = _voiceAmplitude.asStateFlow()
 
+  private val _usingGoogleTts = MutableStateFlow(false)
+  val usingGoogleTts: StateFlow<Boolean> = _usingGoogleTts.asStateFlow()
+
   private var speechRecognizer: SpeechRecognizer? = null
   private var tts: TextToSpeech? = null
   @Volatile private var ttsReady = false
   @Volatile private var pendingSpeech: PendingSpeech? = null
   @Volatile private var activeUtteranceId: String? = null
   @Volatile private var onUtteranceDoneCallback: (() -> Unit)? = null
+  @Volatile private var onBargeInCallback: (() -> Unit)? = null
+
+  @Volatile private var activeStreamConfig: StreamSessionConfig? = null
+  @Volatile private var streamSpokenAnyChunk = false
+  @Volatile private var streamFinished = false
+  @Volatile private var lastQueuedStreamUtteranceId: String? = null
 
   private var pendingListenRunnable: Runnable? = null
   private var lastPartialCaptured: String = ""
   private var onFinalResultCallback: ((String) -> Unit)? = null
   private var onSpeechErrorCallback: ((message: String, retryable: Boolean) -> Unit)? = null
 
+  private val bargeInRunning = AtomicBoolean(false)
+  @Volatile private var bargeInThread: Thread? = null
+
   init {
+    initTtsEngine(preferredEngine = GOOGLE_TTS_ENGINE, allowDefaultFallback = true)
+  }
+
+  private fun initTtsEngine(preferredEngine: String?, allowDefaultFallback: Boolean) {
     try {
-      tts =
-        TextToSpeech(appContext) { status ->
+      val listener =
+        TextToSpeech.OnInitListener { status ->
           mainHandler.post {
             val engine = tts
             if (status == TextToSpeech.SUCCESS && engine != null) {
               ttsReady = true
+              _usingGoogleTts.value = preferredEngine == GOOGLE_TTS_ENGINE
+              configureTtsEngine(engine)
+            } else if (allowDefaultFallback && preferredEngine != null) {
+              Log.w(TAG, "Google TTS engine unavailable (status $status), falling back to system TTS")
               try {
-                engine.setAudioAttributes(
-                  AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-                )
+                tts?.shutdown()
               } catch (_: Exception) {
               }
-              selectBestVoiceForLanguage(engine, VoiceLanguage.URDU, TtsVoiceStyle.FEMALE_BALANCED)
-              try {
-                engine.setOnUtteranceProgressListener(
-                  object : UtteranceProgressListener() {
-                    override fun onStart(utteranceId: String?) {
-                      _isSpeaking.value = true
-                    }
-
-                    override fun onDone(utteranceId: String?) {
-                      _isSpeaking.value = false
-                      if (utteranceId == activeUtteranceId) {
-                        val cb = onUtteranceDoneCallback
-                        onUtteranceDoneCallback = null
-                        if (cb != null) {
-                          mainHandler.post { cb.invoke() }
-                        }
-                      }
-                    }
-
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(utteranceId: String?) {
-                      _isSpeaking.value = false
-                      if (utteranceId == activeUtteranceId) {
-                        val cb = onUtteranceDoneCallback
-                        onUtteranceDoneCallback = null
-                        if (cb != null) {
-                          mainHandler.post { cb.invoke() }
-                        }
-                      }
-                    }
-
-                    override fun onError(utteranceId: String?, errorCode: Int) {
-                      _isSpeaking.value = false
-                      if (utteranceId == activeUtteranceId) {
-                        val cb = onUtteranceDoneCallback
-                        onUtteranceDoneCallback = null
-                        if (cb != null) {
-                          mainHandler.post { cb.invoke() }
-                        }
-                      }
-                    }
-                  },
-                )
-              } catch (e: Exception) {
-                Log.w(TAG, "Failed to attach TTS utterance listener: ${e.message}")
-              }
-              val queued = pendingSpeech
-              pendingSpeech = null
-              if (queued != null && !queued.muted) {
-                speakInternal(queued)
-              }
+              tts = null
+              initTtsEngine(preferredEngine = null, allowDefaultFallback = false)
             } else {
               Log.w(TAG, "TextToSpeech init failed with status $status")
             }
           }
         }
+      tts =
+        if (preferredEngine != null) {
+          TextToSpeech(appContext, listener, preferredEngine)
+        } else {
+          TextToSpeech(appContext, listener)
+        }
     } catch (t: Throwable) {
-      Log.e(TAG, "Unable to create TextToSpeech engine: ${t.message}")
+      if (allowDefaultFallback && preferredEngine != null) {
+        initTtsEngine(preferredEngine = null, allowDefaultFallback = false)
+      } else {
+        Log.e(TAG, "Unable to create TextToSpeech engine: ${t.message}")
+      }
+    }
+  }
+
+  private fun configureTtsEngine(engine: TextToSpeech) {
+    try {
+      engine.setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_ASSISTANT)
+          .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+          .build(),
+      )
+    } catch (_: Exception) {
+    }
+    selectBestVoiceForLanguage(engine, VoiceLanguage.URDU, TtsVoiceStyle.FEMALE_BALANCED)
+    try {
+      engine.setOnUtteranceProgressListener(
+        object : UtteranceProgressListener() {
+          override fun onStart(utteranceId: String?) {
+            _isSpeaking.value = true
+          }
+
+          override fun onDone(utteranceId: String?) {
+            handleUtteranceComplete(utteranceId)
+          }
+
+          @Deprecated("Deprecated in Java")
+          override fun onError(utteranceId: String?) {
+            handleUtteranceComplete(utteranceId)
+          }
+
+          override fun onError(utteranceId: String?, errorCode: Int) {
+            handleUtteranceComplete(utteranceId)
+          }
+        },
+      )
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to attach TTS utterance listener: ${e.message}")
+    }
+
+    val queued = pendingSpeech
+    pendingSpeech = null
+    if (queued != null && !queued.muted) {
+      speakInternal(queued)
+    }
+  }
+
+  private fun handleUtteranceComplete(utteranceId: String?) {
+    val singleMatch = activeUtteranceId != null && utteranceId == activeUtteranceId
+    val streamMatch = streamFinished && lastQueuedStreamUtteranceId != null && utteranceId == lastQueuedStreamUtteranceId
+    if (singleMatch || streamMatch) {
+      stopBargeInMonitor()
+      _isSpeaking.value = false
+      activeUtteranceId = null
+      lastQueuedStreamUtteranceId = null
+      activeStreamConfig = null
+      val cb = onUtteranceDoneCallback
+      onUtteranceDoneCallback = null
+      onBargeInCallback = null
+      if (cb != null) {
+        mainHandler.post { cb.invoke() }
+      }
+    }
+  }
+
+  fun openGoogleUrduVoiceInstaller() {
+    try {
+      val installIntent =
+        Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
+          setPackage(GOOGLE_TTS_ENGINE)
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+      appContext.startActivity(installIntent)
+    } catch (_: Exception) {
+      try {
+        appContext.startActivity(
+          Intent("com.android.settings.TTS_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+      } catch (_: Exception) {
+      }
     }
   }
 
@@ -144,13 +220,13 @@ class VoiceController(context: Context) {
     onError: (message: String, retryable: Boolean) -> Unit,
   ) {
     if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
-      onError("On-device speech recognition is not available on this device.", false)
+      onError("Voice recognition service is unavailable on this device.", false)
       return
     }
     stopSpeaking()
     onFinalResultCallback = onResult
     onSpeechErrorCallback = onError
-    scheduleListenInternal(bcp47 = language.bcp47, fallbackTried = false, delayMs = 220L)
+    scheduleListenInternal(bcp47 = language.bcp47, fallbackTried = false, delayMs = 150L)
   }
 
   private fun scheduleListenInternal(
@@ -205,7 +281,6 @@ class VoiceController(context: Context) {
             _isListening.value = false
             _voiceAmplitude.value = 0f
 
-            // If partial speech was already heard before timeout/no-match, deliver it instead of dropping it
             val isSilenceOrNoMatch =
               error == SpeechRecognizer.ERROR_NO_MATCH ||
                 error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -217,7 +292,7 @@ class VoiceController(context: Context) {
               return
             }
 
-            // Auto-recover seamlessly from SpeechRecognizer code 11 / 8 / 12
+            // Recover seamlessly from Google Speech Services disconnect/busy/language code 11, 8, 12
             val isServerOrLangError =
               error == 11 || // SpeechRecognizer.ERROR_SERVER_DISCONNECTED
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
@@ -230,26 +305,19 @@ class VoiceController(context: Context) {
                   else -> "en-US"
                 }
               Log.w(TAG, "Recovering from SpeechRecognizer error $error with tag $nextTag")
-              scheduleListenInternal(bcp47 = nextTag, fallbackTried = true, delayMs = 400L)
+              scheduleListenInternal(bcp47 = nextTag, fallbackTried = true, delayMs = 280L)
               return
             }
 
             val msg =
               when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH -> "Listening again…"
-                SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening again…"
-                SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Listening…"
                 SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required."
                 SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                  "Speech recognition network error."
-                11 -> "Voice service reconnecting…"
-                else -> "Voice recognition interrupted (code $error)."
+                  "Reconnecting voice network…"
+                else -> "Reconnecting voice listener…"
               }
-            val retryable =
-              isSilenceOrNoMatch ||
-                error == 11 ||
-                error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
-                error == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+            val retryable = error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS
             onSpeechErrorCallback?.invoke(msg, retryable)
           }
 
@@ -263,7 +331,7 @@ class VoiceController(context: Context) {
             if (best.isNotEmpty()) {
               onFinalResultCallback?.invoke(best)
             } else {
-              onSpeechErrorCallback?.invoke("Listening again…", true)
+              onSpeechErrorCallback?.invoke("Listening…", true)
             }
           }
 
@@ -287,8 +355,9 @@ class VoiceController(context: Context) {
           putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, bcp47)
           putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2400L)
-          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1900L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
         }
       speechRecognizer = recognizer
       _isListening.value = true
@@ -326,17 +395,103 @@ class VoiceController(context: Context) {
     voiceStyle: TtsVoiceStyle,
     muted: Boolean,
     onDone: (() -> Unit)? = null,
+    onBargeIn: (() -> Unit)? = null,
   ) {
     if (muted || text.isBlank()) {
       onDone?.invoke()
       return
     }
-    val request = PendingSpeech(text, language, speed, pitch, voiceStyle, muted, onDone)
+    activeStreamConfig = null
+    streamFinished = false
+    lastQueuedStreamUtteranceId = null
+    val request = PendingSpeech(text, language, speed, pitch, voiceStyle, muted, onDone, onBargeIn)
     if (!ttsReady) {
       pendingSpeech = request
       return
     }
     speakInternal(request)
+  }
+
+  fun beginStreamingSpeech(
+    language: VoiceLanguage,
+    speed: Float,
+    pitch: Float,
+    voiceStyle: TtsVoiceStyle,
+    muted: Boolean,
+    onBargeIn: (() -> Unit)? = null,
+  ) {
+    stopBargeInMonitor()
+    activeUtteranceId = null
+    onUtteranceDoneCallback = null
+    onBargeInCallback = onBargeIn
+    streamSpokenAnyChunk = false
+    streamFinished = false
+    lastQueuedStreamUtteranceId = null
+    activeStreamConfig = StreamSessionConfig(language, speed, pitch, voiceStyle, muted, onBargeIn)
+
+    if (!muted && ttsReady) {
+      tts?.let { engine ->
+        selectBestVoiceForLanguage(engine, language, voiceStyle)
+        applyTtsCadence(engine, speed, pitch, voiceStyle)
+      }
+    }
+  }
+
+  fun enqueueStreamingSentence(rawSentence: String) {
+    val cfg = activeStreamConfig ?: return
+    if (cfg.muted || !ttsReady) return
+    val clean = cleanTextForTts(rawSentence)
+    if (clean.isBlank()) return
+    val engine = tts ?: return
+
+    try {
+      val queueMode = if (!streamSpokenAnyChunk) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+      val uid = "amai_stream_${System.nanoTime()}"
+      lastQueuedStreamUtteranceId = uid
+      activeUtteranceId = null
+      _isSpeaking.value = true
+      val res = engine.speak(clean, queueMode, null, uid)
+      if (res == TextToSpeech.SUCCESS) {
+        if (!streamSpokenAnyChunk) {
+          streamSpokenAnyChunk = true
+          startBargeInMonitor(cfg.onBargeIn)
+        }
+      }
+    } catch (e: Exception) {
+      Log.w(TAG, "Streaming sentence speak error: ${e.message}")
+    }
+  }
+
+  fun finishStreamingSpeech(fallbackFullText: String, onDone: (() -> Unit)? = null) {
+    val cfg = activeStreamConfig
+    if (cfg == null || cfg.muted || !ttsReady) {
+      activeStreamConfig = null
+      stopBargeInMonitor()
+      _isSpeaking.value = false
+      onDone?.invoke()
+      return
+    }
+
+    if (!streamSpokenAnyChunk) {
+      // Fallback to speaking full text if streaming chunks had no terminal punctuation
+      speak(
+        text = fallbackFullText,
+        language = cfg.language,
+        speed = cfg.speed,
+        pitch = cfg.pitch,
+        voiceStyle = cfg.voiceStyle,
+        muted = cfg.muted,
+        onDone = onDone,
+        onBargeIn = cfg.onBargeIn,
+      )
+      return
+    }
+
+    onUtteranceDoneCallback = onDone
+    streamFinished = true
+    if (tts?.isSpeaking == false && lastQueuedStreamUtteranceId != null) {
+      handleUtteranceComplete(lastQueuedStreamUtteranceId)
+    }
   }
 
   private fun selectBestVoiceForLanguage(
@@ -345,13 +500,14 @@ class VoiceController(context: Context) {
     voiceStyle: TtsVoiceStyle,
   ) {
     if (engine == null) return
+    // Strictly never fall back from Urdu to Hindi ("hi")
     val langCodes =
       when (language) {
-        VoiceLanguage.URDU -> listOf("ur", "hi", "en")
+        VoiceLanguage.URDU -> listOf("ur", "en")
         VoiceLanguage.HINDI -> listOf("hi", "en")
         VoiceLanguage.ARABIC -> listOf("ar", "en")
-        VoiceLanguage.PUNJABI -> listOf("pa", "ur", "hi", "en")
-        VoiceLanguage.ENGLISH_HINGLISH -> listOf("en", "hi")
+        VoiceLanguage.PUNJABI -> listOf("pa", "ur", "en")
+        VoiceLanguage.ENGLISH_HINGLISH -> listOf("en")
       }
     val availableVoices =
       try {
@@ -369,20 +525,33 @@ class VoiceController(context: Context) {
         val wantMale = voiceStyle == TtsVoiceStyle.MALE_DEEP
         val bestVoice =
           matching.maxByOrNull { v ->
-            // Prefer high/very-high quality natural neural voices over robotic legacy voices
             var score = v.quality
-            if (v.quality >= Voice.QUALITY_HIGH) score += 250
-            if (v.name.contains("network", ignoreCase = true) && v.quality >= Voice.QUALITY_HIGH) score += 90
-            if (!v.isNetworkConnectionRequired) score += 25
-            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") score += 160
             val nameLower = v.name.lowercase()
+            if (v.quality >= Voice.QUALITY_VERY_HIGH) score += 320
+            else if (v.quality >= Voice.QUALITY_HIGH) score += 240
+
+            // Google Assistant ("Hey Google") uses network/neural studio voices when online
+            if (
+              nameLower.contains("network") ||
+                nameLower.contains("neural") ||
+                nameLower.contains("wavenet") ||
+                nameLower.contains("studio")
+            ) {
+              score += 180
+            }
+            if (!v.isNetworkConnectionRequired && v.quality >= Voice.QUALITY_HIGH) {
+              score += 35
+            }
+            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") {
+              score += 220
+            }
             if (wantMale && (nameLower.contains("male") || nameLower.contains("-m-") || nameLower.contains("iom") || nameLower.contains("urm"))) {
               score += 80
-            } else if (!wantMale && (nameLower.contains("female") || nameLower.contains("-f-") || nameLower.contains("urf"))) {
+            } else if (!wantMale && (nameLower.contains("female") || nameLower.contains("-f-") || nameLower.contains("urf") || nameLower.contains("cfn"))) {
               score += 80
             }
             if (v.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true) {
-              score -= 1000
+              score -= 2000
             }
             score
           }
@@ -404,13 +573,13 @@ class VoiceController(context: Context) {
     val fallbackLocales =
       when (language) {
         VoiceLanguage.URDU ->
-          listOf(Locale.forLanguageTag("ur-PK"), Locale.forLanguageTag("ur-IN"), Locale.forLanguageTag("hi-IN"), Locale.US)
+          listOf(Locale.forLanguageTag("ur-PK"), Locale.forLanguageTag("ur-IN"), Locale.US)
         VoiceLanguage.HINDI ->
-          listOf(Locale.forLanguageTag("hi-IN"), Locale.forLanguageTag("en-IN"), Locale.US)
+          listOf(Locale.forLanguageTag("hi-IN"), Locale.US)
         VoiceLanguage.ARABIC ->
           listOf(Locale.forLanguageTag("ar-SA"), Locale.forLanguageTag("ar"), Locale.US)
         VoiceLanguage.PUNJABI ->
-          listOf(Locale.forLanguageTag("pa-Guru-IN"), Locale.forLanguageTag("ur-PK"), Locale.forLanguageTag("hi-IN"), Locale.US)
+          listOf(Locale.forLanguageTag("pa-Guru-IN"), Locale.forLanguageTag("ur-PK"), Locale.US)
         VoiceLanguage.ENGLISH_HINGLISH ->
           listOf(Locale.forLanguageTag("en-IN"), Locale.US)
       }
@@ -431,6 +600,33 @@ class VoiceController(context: Context) {
     }
   }
 
+  private fun applyTtsCadence(
+    engine: TextToSpeech,
+    speed: Float,
+    pitch: Float,
+    voiceStyle: TtsVoiceStyle,
+  ) {
+    val adjustedPitch =
+      when (voiceStyle) {
+        TtsVoiceStyle.MALE_DEEP -> (pitch * 0.91f).coerceIn(0.65f, 1.45f)
+        TtsVoiceStyle.FEMALE_BALANCED -> (pitch * 1.02f).coerceIn(0.65f, 1.5f)
+      }
+    val fluentSpeed = (speed * 1.02f).coerceIn(0.75f, 1.55f)
+    engine.setSpeechRate(fluentSpeed)
+    engine.setPitch(adjustedPitch)
+  }
+
+  private fun cleanTextForTts(raw: String): String {
+    return raw
+      .replace(Regex("""https?://\S+"""), "")
+      .replace(Regex("""[*_`#>•·—|]"""), " ")
+      .replace(Regex("""\s*-\s+"""), ", ")
+      .replace(Regex("""\n+"""), "۔ ")
+      .replace(Regex("""\s+"""), " ")
+      .trim()
+      .take(1800)
+  }
+
   private fun speakInternal(req: PendingSpeech) {
     try {
       val engine = tts ?: run {
@@ -438,49 +634,153 @@ class VoiceController(context: Context) {
         return
       }
       selectBestVoiceForLanguage(engine, req.language, req.voiceStyle)
+      applyTtsCadence(engine, req.speed, req.pitch, req.voiceStyle)
 
-      val adjustedPitch =
-        when (req.voiceStyle) {
-          TtsVoiceStyle.MALE_DEEP -> (req.pitch * 0.90f).coerceIn(0.65f, 1.45f)
-          TtsVoiceStyle.FEMALE_BALANCED -> (req.pitch * 1.02f).coerceIn(0.65f, 1.5f)
-        }
+      val cleanText = cleanTextForTts(req.text)
+      if (cleanText.isEmpty()) {
+        req.onDone?.invoke()
+        return
+      }
 
-      // Smooth human cadence without choppy staccato pauses
-      val fluentSpeed = (req.speed * 0.98f).coerceIn(0.75f, 1.5f)
-      engine.setSpeechRate(fluentSpeed)
-      engine.setPitch(adjustedPitch)
-
-      val cleanText =
-        req.text
-          .replace(Regex("""https?://\S+"""), "")
-          .replace(Regex("""[*_`#>•·—|]"""), " ")
-          .replace(Regex("""\s*-\s+"""), ", ")
-          .replace(Regex("""\n+"""), "۔ ")
-          .replace(Regex("""\s+"""), " ")
-          .trim()
-          .take(1800)
-
-      val utteranceId = "amai_${System.currentTimeMillis()}"
+      val utteranceId = "amai_${System.nanoTime()}"
       activeUtteranceId = utteranceId
+      lastQueuedStreamUtteranceId = null
+      streamFinished = false
       onUtteranceDoneCallback = req.onDone
+      onBargeInCallback = req.onBargeIn
       _isSpeaking.value = true
       val res = engine.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
       if (res != TextToSpeech.SUCCESS) {
         _isSpeaking.value = false
         onUtteranceDoneCallback = null
+        onBargeInCallback = null
         req.onDone?.invoke()
+      } else {
+        startBargeInMonitor(req.onBargeIn)
       }
     } catch (e: Exception) {
+      stopBargeInMonitor()
       _isSpeaking.value = false
       onUtteranceDoneCallback = null
+      onBargeInCallback = null
       Log.w(TAG, "TTS speak error: ${e.message}")
       req.onDone?.invoke()
     }
   }
 
+  private fun startBargeInMonitor(onBargeIn: (() -> Unit)?) {
+    if (onBargeIn == null) return
+    val hasMic =
+      ContextCompat.checkSelfPermission(appContext, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    if (!hasMic) return
+
+    stopBargeInMonitor()
+    if (!bargeInRunning.compareAndSet(false, true)) return
+
+    val thread =
+      Thread {
+        var recorder: AudioRecord? = null
+        var aec: AcousticEchoCanceler? = null
+        var ns: NoiseSuppressor? = null
+        try {
+          val sampleRate = 16_000
+          val minBuf =
+            AudioRecord.getMinBufferSize(
+              sampleRate,
+              AudioFormat.CHANNEL_IN_MONO,
+              AudioFormat.ENCODING_PCM_16BIT,
+            )
+          if (minBuf <= 0) return@Thread
+          val frameSamples = 640 // 40ms @ 16kHz
+          recorder =
+            AudioRecord(
+              MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+              sampleRate,
+              AudioFormat.CHANNEL_IN_MONO,
+              AudioFormat.ENCODING_PCM_16BIT,
+              maxOf(minBuf, frameSamples * 4),
+            )
+          if (recorder.state != AudioRecord.STATE_INITIALIZED) return@Thread
+
+          if (AcousticEchoCanceler.isAvailable()) {
+            aec = runCatching { AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+          }
+          if (NoiseSuppressor.isAvailable()) {
+            ns = runCatching { NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true } }.getOrNull()
+          }
+
+          val buffer = ShortArray(frameSamples)
+          val startAtMs = System.currentTimeMillis()
+          var loudFrames = 0
+          recorder.startRecording()
+
+          while (bargeInRunning.get() && _isSpeaking.value) {
+            val read = recorder.read(buffer, 0, frameSamples)
+            if (read <= 0) continue
+            // Wait 480ms for TTS audio ramp-up so speaker start doesn't self-trigger
+            if (System.currentTimeMillis() - startAtMs < 480L) continue
+
+            var sumSq = 0.0
+            for (i in 0 until read) {
+              val s = buffer[i].toDouble()
+              sumSq += s * s
+            }
+            val rms = sqrt(sumSq / read)
+            if (rms > 2400.0) {
+              loudFrames++
+              if (loudFrames >= 3) {
+                bargeInRunning.set(false)
+                mainHandler.post {
+                  if (_isSpeaking.value) {
+                    val cb = onBargeInCallback
+                    stopSpeaking()
+                    cb?.invoke()
+                  }
+                }
+                break
+              }
+            } else {
+              loudFrames = 0
+            }
+          }
+        } catch (t: Throwable) {
+          Log.d(TAG, "Barge-in monitor skipped: ${t.message}")
+        } finally {
+          bargeInRunning.set(false)
+          try {
+            recorder?.stop()
+          } catch (_: Exception) {
+          }
+          try {
+            aec?.release()
+            ns?.release()
+            recorder?.release()
+          } catch (_: Exception) {
+          }
+        }
+      }.apply {
+        name = "AmAiBargeInMonitor"
+        isDaemon = true
+      }
+    bargeInThread = thread
+    thread.start()
+  }
+
+  private fun stopBargeInMonitor() {
+    bargeInRunning.set(false)
+    bargeInThread = null
+  }
+
   fun stopSpeaking() {
+    stopBargeInMonitor()
     pendingSpeech = null
+    activeStreamConfig = null
+    streamFinished = false
+    lastQueuedStreamUtteranceId = null
+    activeUtteranceId = null
     onUtteranceDoneCallback = null
+    onBargeInCallback = null
     try {
       tts?.stop()
     } catch (_: Exception) {
@@ -489,10 +789,13 @@ class VoiceController(context: Context) {
   }
 
   fun release() {
+    stopBargeInMonitor()
     pendingListenRunnable?.let { mainHandler.removeCallbacks(it) }
     pendingListenRunnable = null
     pendingSpeech = null
+    activeStreamConfig = null
     onUtteranceDoneCallback = null
+    onBargeInCallback = null
     try {
       speechRecognizer?.destroy()
       speechRecognizer = null

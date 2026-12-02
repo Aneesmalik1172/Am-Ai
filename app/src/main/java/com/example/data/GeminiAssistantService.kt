@@ -196,9 +196,9 @@ class GeminiAssistantService {
       val langGuidance =
         when (voiceLanguage) {
           VoiceLanguage.URDU ->
-            "Reply ONLY in natural, fluent, everyday spoken Urdu script (like a warm Pakistani human talking naturally). Use short smooth sentences with Urdu commas (،) and full stops (۔). Never use markdown asterisks, bullet lists, hashtags, emojis, or robotic formal phrasing."
+            "Reply ONLY in pure, natural, everyday Pakistani Urdu script (اردو رسم الخط) — NEVER use Hindi vocabulary (such as कृपया, धन्यवाद, सहायता, कैसे हो, बताइए क्या सहायता करूँ), Devanagari script, or Hinglish. Sound warm, human, and effortless like Google Assistant speaking fluent Pakistani Urdu. Use short smooth sentences with Urdu commas (،) and full stops (۔). Never use markdown asterisks, bullet lists, hashtags, or emojis."
           VoiceLanguage.ENGLISH_HINGLISH ->
-            "Match the user's language naturally (English, Roman Urdu, or Hindi/Hinglish) in warm, concise spoken sentences without markdown symbols."
+            "Match the user's language naturally (English, Roman Urdu, or Hinglish) in warm, concise spoken sentences without markdown symbols."
           VoiceLanguage.HINDI ->
             "Respond in natural, polite, fluent conversational Hindi without markdown symbols or robotic lists."
           VoiceLanguage.ARABIC ->
@@ -221,7 +221,7 @@ class GeminiAssistantService {
         You MUST embody the ${mood.label} persona strongly in your tone, warmth, and word choice on every reply.
         $langGuidance
         Address the user as $userName naturally when appropriate.
-        Keep voice replies concise (1 to 4 flowing sentences unless asked for detail) so Text-to-Speech sounds smooth and human.
+        Keep voice replies crisp and direct (1 to 3 flowing sentences unless asked for detail) so spoken responses start fast and sound natural.
         """.trimIndent()
 
       val userTurnPrompt =

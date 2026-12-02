@@ -15,10 +15,24 @@ class DeviceCommandParserTest {
   @Test
   fun `parses background mode and stop hands-free commands`() {
     assertEquals(DeviceAction.GoToBackground, DeviceCommandParser.parse("Background mein jao"))
+    assertEquals(DeviceAction.GoToBackground, DeviceCommandParser.parse("Background pe jao"))
     assertEquals(DeviceAction.GoToBackground, DeviceCommandParser.parse("Please go to background"))
     assertEquals(DeviceAction.GoToBackground, DeviceCommandParser.parse("بیک گراؤنڈ میں جاؤ"))
+    assertEquals(DeviceAction.GoToBackground, DeviceCommandParser.parse("بیک گراؤنڈ پہ جاؤ"))
     assertEquals(DeviceAction.StopHandsFree, DeviceCommandParser.parse("Chup ho jao"))
     assertEquals(DeviceAction.StopHandsFree, DeviceCommandParser.parse("stop listening"))
+  }
+
+  @Test
+  fun `parses compound background plus WhatsApp commands`() {
+    val actions = DeviceCommandParser.parseAll("Background pe jao aur WhatsApp kholo")
+    assertEquals(listOf(DeviceAction.GoToBackground, DeviceAction.OpenApp("WhatsApp")), actions)
+
+    val urActions = DeviceCommandParser.parseAll("بیک گراؤنڈ پہ جاؤ اور واٹس ایپ کھولو")
+    assertEquals(listOf(DeviceAction.GoToBackground, DeviceAction.OpenApp("واٹس ایپ")), urActions)
+
+    val goAndSearch = DeviceCommandParser.parseAll("Go to background and open YouTube")
+    assertEquals(listOf(DeviceAction.GoToBackground, DeviceAction.OpenApp("YouTube")), goAndSearch)
   }
 
   @Test

@@ -152,7 +152,7 @@ class DeviceCommandExecutor(private val context: Context) {
   }
 
   private fun launchInstalledApp(rawQuery: String): CommandExecutionResult {
-    val cleanQuery = rawQuery.trim().lowercase()
+    val cleanQuery = normalizeAppQuery(rawQuery)
     val pm = context.packageManager
     val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
     val activities = pm.queryIntentActivities(mainIntent, 0)
@@ -170,9 +170,32 @@ class DeviceCommandExecutor(private val context: Context) {
     if (match != null) {
       val launch = pm.getLaunchIntentForPackage(match.activityInfo.packageName)
       if (launch != null) {
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         context.startActivity(launch)
         val appName = match.loadLabel(pm).toString()
+        return CommandExecutionResult(
+          handled = true,
+          actionLabel = "Opened $appName",
+          assistantNote = "Launched $appName on the device.",
+        )
+      }
+    }
+
+    // Direct package fallbacks for popular apps when label/query uses regional spelling
+    val fallbackPackages =
+      when {
+        cleanQuery.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
+        cleanQuery.contains("youtube") -> listOf("com.google.android.youtube")
+        cleanQuery.contains("chrome") -> listOf("com.android.chrome")
+        cleanQuery.contains("google") -> listOf("com.google.android.googlequicksearchbox", "com.android.chrome")
+        else -> emptyList()
+      }
+    for (pkg in fallbackPackages) {
+      val launch = pm.getLaunchIntentForPackage(pkg)
+      if (launch != null) {
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        context.startActivity(launch)
+        val appName = rawQuery.trim()
         return CommandExecutionResult(
           handled = true,
           actionLabel = "Opened $appName",
@@ -186,6 +209,32 @@ class DeviceCommandExecutor(private val context: Context) {
       actionLabel = "App not found: $rawQuery",
       assistantNote = "Could not find an installed launcher app matching \"$rawQuery\".",
     )
+  }
+
+  private fun normalizeAppQuery(rawQuery: String): String {
+    val trimmed = rawQuery.trim().lowercase()
+    val urduAliases =
+      mapOf(
+        "واٹس ایپ" to "whatsapp",
+        "واٹساپ" to "whatsapp",
+        "وتس ایپ" to "whatsapp",
+        "what's app" to "whatsapp",
+        "whats app" to "whatsapp",
+        "یوٹیوب" to "youtube",
+        "گوگل" to "google",
+        "کروم" to "chrome",
+        "کیمرہ" to "camera",
+        "سیٹنگز" to "settings",
+        "فون" to "phone",
+        "کیلکولیٹر" to "calculator",
+        "فیس بک" to "facebook",
+        "انسٹاگرام" to "instagram",
+        "ٹک ٹاک" to "tiktok",
+        "جی میل" to "gmail",
+        "میپس" to "maps",
+      )
+    urduAliases.entries.firstOrNull { (k, _) -> trimmed.contains(k) }?.let { return it.value }
+    return trimmed
   }
 
   private fun placeCall(target: String): CommandExecutionResult {

@@ -74,23 +74,47 @@ enum class VolumeDirection {
 }
 
 object DeviceCommandParser {
-  fun parse(rawInput: String): DeviceAction? {
+  private val backgroundClauseRegex =
+    Regex(
+      """(?:(?:tum|aap|please|تم|آپ)\s+)?(?:back\s*ground\s*(?:mein|me|pe|par|per)\s*(?:chale\s+|chali\s+)?(?:jao|chalo|raho)|go\s+to\s+background|run\s+in\s+background|minimize\s+app|بیک\s*گرا[ؤو]نڈ\s*(?:میں|پہ|پر|پے)?\s*(?:چلے\s+|چلی\s+)?(?:جاؤ|جائیں|چلو|آؤ|رہو))""",
+      RegexOption.IGNORE_CASE,
+    )
+
+  fun parse(rawInput: String): DeviceAction? = parseAll(rawInput).firstOrNull()
+
+  fun parseAll(rawInput: String): List<DeviceAction> {
+    val text = rawInput.trim()
+    if (text.isEmpty()) return emptyList()
+
+    val actions = mutableListOf<DeviceAction>()
+    val bgMatch = backgroundClauseRegex.find(text)
+    if (bgMatch != null) {
+      actions.add(DeviceAction.GoToBackground)
+      val remainder =
+        text
+          .removeRange(bgMatch.range)
+          .replace(Regex("""^\s*(?:,|۔|\band\b|\bthen\b|\baur\b|\bphir\b|اور|پھر)+\s*""", RegexOption.IGNORE_CASE), "")
+          .replace(Regex("""\s*(?:,|۔|\band\b|\bthen\b|\baur\b|\bphir\b|اور|پھر)+\s*$""", RegexOption.IGNORE_CASE), "")
+          .trim()
+      if (remainder.isNotEmpty()) {
+        parseSingle(remainder)?.let { actions.add(it) }
+      }
+      return actions
+    }
+
+    parseSingle(text)?.let { actions.add(it) }
+    return actions
+  }
+
+  private fun parseSingle(rawInput: String): DeviceAction? {
     val text = rawInput.trim()
     if (text.isEmpty()) return null
     val lower = text.lowercase()
 
-    // 0. Go to background & stay active ("background mein jao", "go to background", "بیک گراؤنڈ میں چلے جاؤ")
+    // 0. Fallback Go to background & stay active
     if (
-      lower.contains("background mein jao") ||
-        lower.contains("background mein chale") ||
-        lower.contains("background me jao") ||
-        lower.contains("background me chale") ||
-        lower.contains("back ground mein") ||
-        lower.contains("go to background") ||
-        lower.contains("run in background") ||
-        lower.contains("minimize app") ||
-        text.contains("بیک گراؤنڈ میں جاؤ") ||
-        (text.contains("بیک گراؤنڈ") && (text.contains("جاؤ") || text.contains("چلے") || text.contains("چلی") || text.contains("جائیں")))
+      backgroundClauseRegex.containsMatchIn(text) ||
+        (text.contains("بیک گراؤنڈ") && (text.contains("جاؤ") || text.contains("چلے") || text.contains("چلی") || text.contains("جائیں") || text.contains("چلو")))
     ) {
       return DeviceAction.GoToBackground
     }
@@ -306,7 +330,8 @@ object DeviceCommandParser {
     if (waMatch != null && !lower.startsWith("open whatsapp") && !lower.startsWith("launch whatsapp")) {
       val target = waMatch.groupValues[1].trim()
       val msg = waMatch.groupValues.getOrNull(2)?.trim().orEmpty()
-      if (target.isNotEmpty() && !target.equals("open", true)) {
+      val launchVerbs = setOf("open", "kholo", "chalao", "start", "launch", "open karo", "khol do")
+      if (target.isNotEmpty() && target.lowercase() !in launchVerbs) {
         return DeviceAction.SendWhatsAppDraft(target = target, message = msg)
       }
     }
@@ -357,8 +382,8 @@ object DeviceCommandParser {
       return DeviceAction.WebSearch(query = webSearch.groupValues[1].trim(), onYouTube = false)
     }
 
-    // 19. App launching
-    val openEn = Regex("""^(?:open|launch|start)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
+    // 19. App launching (English, Roman Urdu, and Urdu script)
+    val openEn = Regex("""^(?:open|launch|start|kholo|کھولو|اوپن\s+کرو)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
     if (openEn != null) {
       val appTarget = openEn.groupValues[1].trim()
       if (appTarget.equals("settings", ignoreCase = true) || appTarget.equals("system settings", ignoreCase = true)) {
@@ -366,7 +391,11 @@ object DeviceCommandParser {
       }
       return DeviceAction.OpenApp(appTarget)
     }
-    val openUr = Regex("""^(.+?)\s+(?:kholo|chalao|open\s+karo)$""", RegexOption.IGNORE_CASE).find(text)
+    val openUr =
+      Regex(
+        """^(.+?)\s+(?:kholo|chalao|open\s+karo|khol\s+do|کھولو|کھولیں|کھول\s+دو|اوپن\s+کرو|اوپن\s+کریں|چلاؤ|چلائیں)$""",
+        RegexOption.IGNORE_CASE,
+      ).find(text)
     if (openUr != null) {
       return DeviceAction.OpenApp(openUr.groupValues[1].trim())
     }

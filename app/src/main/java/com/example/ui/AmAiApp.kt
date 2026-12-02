@@ -80,6 +80,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -97,6 +98,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.service.CapturedNotification
@@ -164,6 +168,7 @@ fun AmAiApp(
   val isSpeaking by vm.isSpeaking.collectAsStateWithLifecycle()
   val isGenerating by vm.isGenerating.collectAsStateWithLifecycle()
   val voiceAmplitude by vm.voiceAmplitude.collectAsStateWithLifecycle()
+  val usingGoogleTts by vm.usingGoogleTts.collectAsStateWithLifecycle()
   val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
   val capturedNotifications by vm.capturedNotifications.collectAsStateWithLifecycle()
   val streamingReply by vm.streamingReply.collectAsStateWithLifecycle()
@@ -177,6 +182,7 @@ fun AmAiApp(
   val workspaceOutput by vm.workspaceOutput.collectAsStateWithLifecycle()
   val workspaceLoading by vm.workspaceLoading.collectAsStateWithLifecycle()
   val workspaceError by vm.workspaceError.collectAsStateWithLifecycle()
+  val lifecycleOwner = LocalLifecycleOwner.current
 
   val micPermissionLauncher =
     rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -235,6 +241,17 @@ fun AmAiApp(
   var showNotifDialog by remember { mutableStateOf(false) }
   var showActivateDialog by remember { mutableStateOf(false) }
   val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+
+  DisposableEffect(lifecycleOwner, currentDest) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME && currentDest == AppDestination.HOME) {
+          vm.resumeHandsFreeIfNeeded()
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
 
   BackHandler(enabled = drawerState.isOpen) {
     scope.launch { drawerState.close() }
@@ -562,12 +579,14 @@ fun AmAiApp(
               preferences = prefs,
               permissions = permissions,
               licenseStatus = licenseStatus,
+              usingGoogleTts = usingGoogleTts,
               onSaveIdentity = vm::updateIdentity,
               onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
               onSelectMood = vm::updateMood,
               onUpdateVoiceLanguage = vm::updateVoiceLanguage,
               onUpdateTts = vm::updateTtsSettings,
               onTestVoice = vm::speakText,
+              onInstallGoogleUrduVoice = vm::openGoogleUrduVoiceInstaller,
               onToggleHandsFreeAutoListen = vm::setHandsFreeAutoListen,
               onToggleBackgroundService = vm::setBackgroundServiceEnabled,
               onToggleFloatingOverlay = vm::setFloatingOverlayEnabled,

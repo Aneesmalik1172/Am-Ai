@@ -99,12 +99,14 @@ fun SettingsScreen(
   preferences: AssistantPreferences,
   permissions: PermissionStatusSnapshot,
   licenseStatus: LicenseUiStatus,
+  usingGoogleTts: Boolean,
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
   onSelectMood: (AssistantMood) -> Unit,
   onUpdateVoiceLanguage: (VoiceLanguage) -> Unit,
   onUpdateTts: (Boolean, Float, Float, TtsVoiceStyle) -> Unit,
   onTestVoice: (String) -> Unit,
+  onInstallGoogleUrduVoice: () -> Unit,
   onToggleHandsFreeAutoListen: (Boolean) -> Unit,
   onToggleBackgroundService: (Boolean) -> Unit,
   onToggleFloatingOverlay: (Boolean) -> Unit,
@@ -439,7 +441,7 @@ fun SettingsScreen(
         onClick = {
           onTestVoice(
             if (preferences.voiceLanguage == VoiceLanguage.URDU) {
-              "السلام علیکم ${preferences.userName}! میں ${preferences.assistantName} ہوں، آپ کی مدد کے لیے تیار ہوں۔"
+              "السلام علیکم ${preferences.userName}! میں ${preferences.assistantName} ہوں، آپ کی مدد کے لیے بالکل تیار ہوں۔"
             } else {
               "Hello ${preferences.userName}, ${preferences.assistantName} is ready to help."
             },
@@ -450,6 +452,31 @@ fun SettingsScreen(
         modifier = Modifier.fillMaxWidth(),
       ) {
         Text("Preview Assistant Voice", color = SkyCyan)
+      }
+
+      Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, if (usingGoogleTts) EmeraldAccent.copy(alpha = 0.45f) else ObsidianOutline),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            text =
+              if (usingGoogleTts) "Google Speech Services (Hey-Google Engine): Active"
+              else "System TTS Active · Install Speech Services by Google for best Urdu voice",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (usingGoogleTts) EmeraldAccent else AmberTrial,
+          )
+          OutlinedButton(
+            onClick = onInstallGoogleUrduVoice,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, ObsidianOutline),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text("Install / Select Google HD Urdu Voice", color = Color.White)
+          }
+        }
       }
     }
 
