@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
@@ -45,6 +46,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -81,6 +83,7 @@ import com.example.data.VoiceLanguage
 import com.example.domain.LicenseDuration
 import com.example.domain.LicenseManager
 import com.example.domain.LicenseUiStatus
+import com.example.ui.AppUpdateUiState
 import com.example.ui.theme.AmberTrial
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricBlue
@@ -100,6 +103,7 @@ fun SettingsScreen(
   permissions: PermissionStatusSnapshot,
   licenseStatus: LicenseUiStatus,
   usingGoogleTts: Boolean,
+  appUpdateState: AppUpdateUiState,
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
   onSelectMood: (AssistantMood) -> Unit,
@@ -112,7 +116,9 @@ fun SettingsScreen(
   onToggleFloatingOverlay: (Boolean) -> Unit,
   onToggleWakePhrase: (Boolean) -> Unit,
   onActivateLicense: (String, (Boolean, String) -> Unit) -> Unit,
-  onCheckAndDownloadUpdates: (String, (Boolean, String) -> Unit) -> Unit,
+  onCheckAndInstallUpdates: () -> Unit,
+  onSaveGithubRepo: (String, (Boolean, String) -> Unit) -> Unit,
+  onMarkReleaseOpened: (String) -> Unit,
   onRefreshPermissions: () -> Unit,
   onReopenSetupWizard: () -> Unit,
   modifier: Modifier = Modifier,
@@ -130,10 +136,6 @@ fun SettingsScreen(
 
   var moodDialogOpen by remember { mutableStateOf(false) }
 
-  var manifestUrlInput by remember(preferences.remoteManifestUrl) { mutableStateOf(preferences.remoteManifestUrl) }
-  var updateBusy by remember { mutableStateOf(false) }
-  var updateStatus by remember { mutableStateOf<String?>(null) }
-
   var licenseKeyInput by remember { mutableStateOf("") }
   var licenseFeedback by remember { mutableStateOf<String?>(null) }
 
@@ -144,6 +146,10 @@ fun SettingsScreen(
   var targetUidInput by remember(preferences.deviceUid) { mutableStateOf(preferences.deviceUid) }
   var selectedDuration by remember { mutableStateOf(LicenseDuration.DAYS_30) }
   var generatedKey by remember { mutableStateOf("") }
+
+  var githubConfigExpanded by remember { mutableStateOf(false) }
+  var githubRepoInput by remember(preferences.githubRepoSlug) { mutableStateOf(preferences.githubRepoSlug) }
+  var githubFeedback by remember { mutableStateOf<String?>(null) }
 
   DisposableEffect(lifecycleOwner) {
     val observer =
@@ -329,58 +335,6 @@ fun SettingsScreen(
             Text("Save Key")
           }
         }
-      }
-    }
-
-    SettingsSectionCard(title = "IN-APP FEATURE UPDATES (NO REINSTALL)") {
-      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-        Text(
-          text = "Feature Pack v${preferences.featurePackVersion}",
-          style = MaterialTheme.typography.titleSmall,
-          color = EmeraldAccent,
-          fontWeight = FontWeight.Bold,
-        )
-        Text("JSON Live Sync", style = MaterialTheme.typography.labelSmall, color = SkyCyan)
-      }
-      Text(
-        text = preferences.featurePackNotes,
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-      )
-      OutlinedTextField(
-        value = manifestUrlInput,
-        onValueChange = { manifestUrlInput = it },
-        label = { Text("Feature Manifest HTTPS URL (optional)") },
-        placeholder = { Text("Leave blank for built-in pack") },
-        singleLine = true,
-        colors =
-          OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = NeonCyan,
-            unfocusedBorderColor = ObsidianOutline,
-            focusedTextColor = Color.White,
-            unfocusedTextColor = Color.White,
-          ),
-        modifier = Modifier.fillMaxWidth(),
-      )
-      if (!updateStatus.isNullOrBlank()) {
-        Text(updateStatus.orEmpty(), style = MaterialTheme.typography.bodySmall, color = NeonCyan)
-      }
-      Button(
-        enabled = !updateBusy,
-        onClick = {
-          updateBusy = true
-          updateStatus = "Checking for feature updates…"
-          onCheckAndDownloadUpdates(manifestUrlInput) { _, msg ->
-            updateBusy = false
-            updateStatus = msg
-          }
-        },
-        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-        modifier = Modifier.fillMaxWidth().testTag("settings_check_updates_button"),
-      ) {
-        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text(if (updateBusy) "Downloading…" else "Check & Download Updates")
       }
     }
 
@@ -774,6 +728,215 @@ fun SettingsScreen(
           Icon(Icons.Filled.Security, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
           Spacer(modifier = Modifier.width(6.dp))
           Text("App Info", color = Color.White)
+        }
+      }
+    }
+
+    SettingsSectionCard(title = "APP UPDATES") {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(
+          text = "Current Version: v${preferences.featurePackVersion}",
+          style = MaterialTheme.typography.titleSmall,
+          color = EmeraldAccent,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text = if (preferences.githubRepoSlug.isNotBlank()) "GitHub Connected" else "In-App Sync",
+          style = MaterialTheme.typography.labelSmall,
+          color = if (preferences.githubRepoSlug.isNotBlank()) NeonCyan else SkyCyan,
+        )
+      }
+      Text(
+        text = preferences.featurePackNotes,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Text(
+        text = "In-app sync updates voice packs & routines (from GitHub am_updates.json). Full APK code updates open in your browser via GitHub Releases.",
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+      )
+
+      when (appUpdateState) {
+        AppUpdateUiState.Idle -> Unit
+        AppUpdateUiState.Checking -> {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            CircularProgressIndicator(color = SkyCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+            Text("Checking for updates…", style = MaterialTheme.typography.bodySmall, color = SkyCyan)
+          }
+        }
+        is AppUpdateUiState.Installing -> {
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              horizontalArrangement = Arrangement.SpaceBetween,
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = "Installing update…",
+                style = MaterialTheme.typography.labelLarge,
+                color = NeonCyan,
+                fontWeight = FontWeight.SemiBold,
+              )
+              Text(
+                text = "${appUpdateState.progress}%",
+                style = MaterialTheme.typography.titleSmall,
+                color = EmeraldAccent,
+                fontWeight = FontWeight.Bold,
+              )
+            }
+            LinearProgressIndicator(
+              progress = { appUpdateState.progress / 100f },
+              color = NeonCyan,
+              trackColor = ObsidianBg,
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+        }
+        is AppUpdateUiState.UpToDate -> {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = ObsidianBg,
+            border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Row(
+              modifier = Modifier.padding(12.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = EmeraldAccent, modifier = Modifier.size(18.dp))
+              Text(
+                text = appUpdateState.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White,
+              )
+            }
+          }
+        }
+        is AppUpdateUiState.ReleaseAvailable -> {
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = ObsidianBg,
+            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+              Text(
+                text = appUpdateState.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White,
+                fontWeight = FontWeight.SemiBold,
+              )
+              if (appUpdateState.release.notes.isNotBlank()) {
+                Text(
+                  text = appUpdateState.release.notes.take(200),
+                  style = MaterialTheme.typography.labelSmall,
+                  color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              OutlinedButton(
+                onClick = {
+                  val targetUrl = appUpdateState.release.apkDownloadUrl.ifBlank { appUpdateState.release.htmlUrl }
+                  if (targetUrl.startsWith("https://")) {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
+                  }
+                  onMarkReleaseOpened(appUpdateState.release.tagName)
+                },
+                border = BorderStroke(1.dp, NeonCyan),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Download New APK (${appUpdateState.release.tagName})", color = NeonCyan)
+              }
+            }
+          }
+        }
+        is AppUpdateUiState.Error -> {
+          Text(
+            text = appUpdateState.message,
+            style = MaterialTheme.typography.bodySmall,
+            color = CrimsonAlert,
+          )
+        }
+      }
+
+      val isBusy = appUpdateState is AppUpdateUiState.Checking || appUpdateState is AppUpdateUiState.Installing
+      Button(
+        enabled = !isBusy,
+        onClick = onCheckAndInstallUpdates,
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        modifier = Modifier.fillMaxWidth().testTag("settings_check_updates_button"),
+      ) {
+        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          when (appUpdateState) {
+            AppUpdateUiState.Checking -> "Checking…"
+            is AppUpdateUiState.Installing -> "Updating ${appUpdateState.progress}%"
+            else -> "Check & Install Updates"
+          },
+        )
+      }
+
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .clickable { githubConfigExpanded = !githubConfigExpanded }
+            .padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text =
+            if (preferences.githubRepoSlug.isNotBlank()) "GitHub Repo: ${preferences.githubRepoSlug}"
+            else "Connect GitHub Repo (auto-detect uploads)",
+          style = MaterialTheme.typography.labelMedium,
+          color = SkyCyan,
+        )
+        Text(
+          text = if (githubConfigExpanded) "Hide" else "Configure",
+          style = MaterialTheme.typography.labelSmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      if (githubConfigExpanded) {
+        OutlinedTextField(
+          value = githubRepoInput,
+          onValueChange = {
+            githubRepoInput = it
+            githubFeedback = null
+          },
+          label = { Text("GitHub username/repo") },
+          placeholder = { Text("e.g. aneesmalik/am-ai") },
+          singleLine = true,
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.fillMaxWidth(),
+        )
+        if (!githubFeedback.isNullOrBlank()) {
+          Text(githubFeedback.orEmpty(), style = MaterialTheme.typography.bodySmall, color = SkyCyan)
+        }
+        OutlinedButton(
+          onClick = {
+            onSaveGithubRepo(githubRepoInput) { _, msg -> githubFeedback = msg }
+          },
+          border = BorderStroke(1.dp, SkyCyan),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Text("Save Repo & Check Updates", color = SkyCyan)
         }
       }
     }

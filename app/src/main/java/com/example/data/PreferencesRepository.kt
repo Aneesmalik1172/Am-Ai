@@ -171,6 +171,10 @@ data class AssistantPreferences(
   val remoteManifestUrl: String = "",
   val featurePackVersion: Int = 1,
   val featurePackNotes: String = "Core Urdu Voice, 22 AI Moods & Full Device Control",
+  val githubRepoSlug: String = "",
+  val lastSeenReleaseTag: String = "",
+  val dismissedPackVersion: Int = 0,
+  val dismissedReleaseTag: String = "",
 )
 
 class PreferencesRepository(private val context: Context) {
@@ -196,6 +200,10 @@ class PreferencesRepository(private val context: Context) {
   private val remoteManifestKey = stringPreferencesKey("remote_manifest_url")
   private val featurePackVersionKey = intPreferencesKey("feature_pack_version")
   private val featurePackNotesKey = stringPreferencesKey("feature_pack_notes")
+  private val githubRepoSlugKey = stringPreferencesKey("github_repo_slug")
+  private val lastSeenReleaseTagKey = stringPreferencesKey("last_seen_release_tag")
+  private val dismissedPackVersionKey = intPreferencesKey("dismissed_pack_version")
+  private val dismissedReleaseTagKey = stringPreferencesKey("dismissed_release_tag")
 
   val preferences: Flow<AssistantPreferences> =
     context.applicationContext.amaiDataStore.data
@@ -231,6 +239,10 @@ class PreferencesRepository(private val context: Context) {
         featurePackVersion = prefs[featurePackVersionKey] ?: 1,
         featurePackNotes =
           prefs[featurePackNotesKey] ?: "Core Urdu Voice, 22 AI Moods & Full Device Control",
+        githubRepoSlug = prefs[githubRepoSlugKey] ?: "",
+        lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
+        dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,
+        dismissedReleaseTag = prefs[dismissedReleaseTagKey] ?: "",
       )
     }
 
@@ -317,6 +329,26 @@ class PreferencesRepository(private val context: Context) {
       prefs[remoteManifestKey] = manifestUrl.trim()
       prefs[featurePackVersionKey] = version
       prefs[featurePackNotesKey] = notes.trim()
+    }
+  }
+
+  suspend fun setGithubRepoSlug(slug: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[githubRepoSlugKey] = slug.trim()
+    }
+  }
+
+  suspend fun saveSeenReleaseTag(tag: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[lastSeenReleaseTagKey] = tag.trim()
+      prefs[dismissedReleaseTagKey] = tag.trim()
+    }
+  }
+
+  suspend fun dismissUpdatePrompt(packVersion: Int, releaseTag: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      if (packVersion > 0) prefs[dismissedPackVersionKey] = packVersion
+      if (releaseTag.isNotBlank()) prefs[dismissedReleaseTagKey] = releaseTag.trim()
     }
   }
 }
