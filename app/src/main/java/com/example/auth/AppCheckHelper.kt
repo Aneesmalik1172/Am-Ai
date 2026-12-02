@@ -19,7 +19,11 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 fun configureAppCheck(context: Context, intent: Intent?) {
   try {
     if (FirebaseApp.getApps(context).isEmpty()) {
-      FirebaseApp.initializeApp(context)
+      val initialized = FirebaseApp.initializeApp(context)
+      if (initialized == null) {
+        Log.i(TAG, "Firebase config not present in build; skipping App Check setup.")
+        return
+      }
     }
 
     if (BuildConfig.DEBUG) {
@@ -33,8 +37,6 @@ fun configureAppCheck(context: Context, intent: Intent?) {
           )
         prefs.edit().putString(DEBUG_SECRET_KEY, debugToken).commit()
         Log.d(TAG, "App Check debug secret configured successfully.")
-      } else {
-        Log.w(TAG, "No debug token found in Intent extra.")
       }
 
       FirebaseAppCheck.getInstance()
@@ -49,14 +51,10 @@ fun configureAppCheck(context: Context, intent: Intent?) {
           FirebaseAppCheck.getInstance()
             .installAppCheckProviderFactory(RecaptchaAppCheckProviderFactory.getInstance(siteKey))
           Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
-        } else {
-          Log.e(TAG, "recaptcha_site_key resource string is blank.")
         }
-      } else {
-        Log.e(TAG, "recaptcha_site_key string resource not found in package.")
       }
     }
   } catch (e: Exception) {
-    Log.e(TAG, "Failed to initialize Firebase App Check", e)
+    Log.w(TAG, "Skipping Firebase App Check init: ${e.message}")
   }
 }

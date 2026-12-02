@@ -189,6 +189,7 @@ fun AmAiApp(
     } else if (!permissions.microphoneGranted) {
       micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
     } else {
+      vm.stopSpeaking()
       vm.startVoiceCapture()
     }
   }
@@ -197,6 +198,12 @@ fun AmAiApp(
     if (launchListeningSignal > 0 && prefs.onboardingCompleted) {
       onConsumeLaunchSignal()
       if (permissions.microphoneGranted) vm.startVoiceCapture()
+    }
+  }
+
+  LaunchedEffect(prefs.onboardingCompleted) {
+    if (prefs.onboardingCompleted) {
+      vm.triggerAutoStartGreetingIfNeeded()
     }
   }
 

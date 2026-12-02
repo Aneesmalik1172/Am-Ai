@@ -1,5 +1,6 @@
 package com.example.domain
 
+import com.example.data.AssistantPreferences
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -25,5 +26,18 @@ class LicenseManagerTest {
 
     val invalidRes = LicenseManager.verifyAndActivateKey(key, uidB, nowMs = 1_000L)
     assertTrue(invalidRes is LicenseVerificationResult.Invalid)
+  }
+
+  @Test
+  fun `free trial lasts 24 hours and expires afterwards`() {
+    val startMs = 1_000_000L
+    val prefs = AssistantPreferences(deviceUid = "DEV-12AB-34CD-56EF", trialStartedAtMs = startMs)
+
+    val activeAt23h = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 23L * 3600_000L)
+    assertTrue(activeAt23h.isTrialActive)
+
+    val expiredAt24h = LicenseManager.evaluateStatus(prefs, nowMs = startMs + 24L * 3600_000L + 1_000L)
+    assertFalse(expiredAt24h.isTrialActive)
+    assertTrue(expiredAt24h.bannerText.contains("Expired"))
   }
 }

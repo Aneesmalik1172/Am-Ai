@@ -69,7 +69,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -146,13 +145,13 @@ fun OnboardingScreen(
   fun guideSpeechForStep(currentStep: Int): String =
     when (currentStep) {
       1 ->
-        "السلام علیکم! پہلے صفحے پر اوپر اپنا نام لکھیں تاکہ میں آپ کو اس نام سے پکار سکوں، اور نیچے میرا نام لکھیں۔ پھر سیو اینڈ کنٹینیو پر کلک کریں۔"
+        "السلام علیکم! خوش آمدید۔ پہلے مرحلے میں اوپر اپنا نام لکھیں تاکہ میں آپ کو آپ کے نام سے پکار سکوں، اور نیچے میرا نام لکھیں۔ پھر نیچے بٹن دبا کر آگے بڑھیں۔"
       2 ->
-        "اب گوگل اے آئی اسٹوڈیو سے اپنی مفت اے پی آئی کی حاصل کریں اور نیچے باکس میں پیسٹ کر کے سیو اینڈ کنٹینیو دبائیں۔ اگر آپ بلٹ ان اے آئی استعمال کرنا چاہتے ہیں تو اسکپ فار ناؤ پر کلک کر سکتے ہیں۔"
+        "اب اپنی اے پی آئی کی شامل کریں۔ اوپر موجود بٹن سے گوگل اے آئی اسٹوڈیو سے اپنی مفت کی حاصل کریں، پھر اسے کاپی کر کے نیچے خانے میں پیسٹ کریں اور سیو کر کے آگے بڑھیں۔"
       3 ->
-        "اب مجھے اپنے فون کی اجازتیں دیں۔ مائیکروفون، نوٹیفکیشن، کیمرہ، کال، کانٹیکٹس اور ایس ایم ایس کی اجازت کے لیے الاؤ آل بٹن پر کلک کریں۔"
+        "اب مجھے اپنے فون کی اجازتیں دیں۔ مائیکروفون، نوٹیفکیشن، کیمرہ، فون کالز، کانٹیکٹس اور پیغامات کی اجازت دینے کے لیے نیچے سب کو اجازت دیں والا بٹن دبائیں۔"
       else ->
-        "آخری مرحلہ! بیک گراؤنڈ میں مسلسل چلنے کے لیے بیٹری، فلوٹنگ ببل، نوٹیفکیشن ایکسس اور ایکسیسیبلٹی سروس آن کریں، پھر فنش پر کلک کریں۔"
+        "آخری مرحلہ! تاکہ میں بیک گراؤنڈ میں بھی آپ کے ساتھ کام کر سکوں، براہ کرم بیٹری، اسکرین اوورلے، نوٹیفکیشن اور ایکسیسیبلٹی کی اجازت آن کریں اور فنش بٹن دبائیں۔"
     }
 
   BackHandler(enabled = step > 1) {
@@ -198,7 +197,6 @@ fun OnboardingScreen(
         .systemBarsPadding()
         .padding(horizontal = 20.dp, vertical = 14.dp),
   ) {
-    // Top Step Header with Top-Right Animated Voice Indicator
     Row(
       modifier = Modifier.fillMaxWidth(),
       verticalAlignment = Alignment.CenterVertically,
@@ -279,7 +277,7 @@ fun OnboardingScreen(
             color = Color.White,
           )
           Text(
-            text = "Choose what your assistant should call you and give them a name. Urdu voice guide is active by default.",
+            text = "Choose what your assistant should call you and give them a name.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -357,7 +355,7 @@ fun OnboardingScreen(
               Spacer(modifier = Modifier.width(10.dp))
               val safeUser = userName.trim().ifEmpty { "Sir" }
               Text(
-                text = "Preview: Assalam-o-Alaikum, $safeUser · \"Hey $safeAssistant\"",
+                text = "Preview: Assalam-o-Alaikum, $safeUser · \"$safeAssistant\"",
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color.White,
               )
@@ -378,7 +376,7 @@ fun OnboardingScreen(
             color = Color.White,
           )
           Text(
-            text = "Use your own Google AI Studio key for high-limit Gemini chat, or tap Skip below to use the built-in AI brain.",
+            text = "Connect your Google AI Studio (Gemini) or OpenAI API key. $safeAssistant runs directly on your own key.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -404,7 +402,7 @@ fun OnboardingScreen(
                 )
               }
               Text(
-                text = "1. Tap \"Get a free key\" below to open Google AI Studio.\n2. Sign in with Google, tap \"Create API key\", then copy it.\n3. Return here and tap \"Paste\" to save.",
+                text = "1. Tap \"Get a free key\" below to open Google AI Studio.\n2. Create & copy your API key (Gemini or OpenAI sk-...).\n3. Return here, tap \"Paste\", and tap \"Save & continue\".",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -435,7 +433,7 @@ fun OnboardingScreen(
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Text(
-                text = "GOOGLE AI STUDIO API KEY",
+                text = "YOUR API KEY",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -449,7 +447,7 @@ fun OnboardingScreen(
                     apiKeyInput = it
                     apiKeyStatus = null
                   },
-                  placeholder = { Text("Your key goes here") },
+                  placeholder = { Text("Paste Gemini or OpenAI key here") },
                   singleLine = true,
                   visualTransformation = PasswordVisualTransformation(),
                   shape = RoundedCornerShape(14.dp),
@@ -468,7 +466,7 @@ fun OnboardingScreen(
                     val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
                     if (pasted.isNotEmpty()) {
                       apiKeyInput = pasted
-                      apiKeyStatus = "Pasted key from clipboard."
+                      apiKeyStatus = "Pasted key from clipboard. Tap Save & continue."
                       apiKeyIsError = false
                     } else {
                       apiKeyStatus = "Clipboard is empty."
@@ -503,7 +501,7 @@ fun OnboardingScreen(
             color = Color.White,
           )
           Text(
-            text = "One tap — Android asks for each in turn. Only the microphone is required; the rest make $safeAssistant useful.",
+            text = "One tap — Android asks for each in turn. Microphone is required so you can talk hands-free immediately.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -732,10 +730,14 @@ fun OnboardingScreen(
           2 -> {
             val trimmed = apiKeyInput.trim()
             if (trimmed.isEmpty()) {
-              step = 3
+              apiKeyStatus = "Please get a free API key and paste it above to continue."
+              apiKeyIsError = true
+              if (!voiceMuted) {
+                onSpeakGuide("براہ کرم اوپر موجود بٹن سے اپنی اے پی آئی کی حاصل کر کے باکس میں پیسٹ کریں، پھر آگے بڑھیں۔")
+              }
             } else {
               apiKeyBusy = true
-              apiKeyStatus = "Verifying Google AI Studio key…"
+              apiKeyStatus = "Verifying API key…"
               apiKeyIsError = false
               onVerifyAndSaveApiKey(trimmed) { ok, msg ->
                 apiKeyBusy = false
@@ -783,37 +785,7 @@ fun OnboardingScreen(
       }
     }
 
-    if (step == 2) {
-      TextButton(
-        onClick = {
-          apiKeyBusy = false
-          apiKeyStatus = null
-          step = 3
-        },
-        modifier = Modifier.align(Alignment.CenterHorizontally).testTag("onboarding_skip_step2_button"),
-      ) {
-        Text(
-          text = "Skip for now (Use built-in AI)",
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-        )
-      }
-    } else if (step < 4) {
-      TextButton(
-        onClick = {
-          onStopSpeaking()
-          onSaveIdentity(userName, assistantName)
-          onFinishOnboarding()
-        },
-        modifier = Modifier.align(Alignment.CenterHorizontally).testTag("onboarding_skip_button"),
-      ) {
-        Text(
-          text = "Skip setup for now",
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-        )
-      }
-    } else {
+    if (step == 4) {
       Text(
         text = "Tip: Turn off battery optimisation so $safeAssistant stays responsive in the background.",
         style = MaterialTheme.typography.bodySmall,

@@ -79,16 +79,18 @@ object DeviceCommandParser {
     if (text.isEmpty()) return null
     val lower = text.lowercase()
 
-    // 0. Go to background & stay active ("background mein jao", "go to background", "بیک گراؤنڈ میں جاؤ")
+    // 0. Go to background & stay active ("background mein jao", "go to background", "بیک گراؤنڈ میں چلے جاؤ")
     if (
       lower.contains("background mein jao") ||
-        lower.contains("background mein chale jao") ||
+        lower.contains("background mein chale") ||
         lower.contains("background me jao") ||
+        lower.contains("background me chale") ||
+        lower.contains("back ground mein") ||
         lower.contains("go to background") ||
         lower.contains("run in background") ||
         lower.contains("minimize app") ||
         text.contains("بیک گراؤنڈ میں جاؤ") ||
-        text.contains("بیک گراؤنڈ") && (text.contains("جاؤ") || text.contains("چلی"))
+        (text.contains("بیک گراؤنڈ") && (text.contains("جاؤ") || text.contains("چلے") || text.contains("چلی") || text.contains("جائیں")))
     ) {
       return DeviceAction.GoToBackground
     }

@@ -43,6 +43,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -143,6 +144,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   val moveToBackgroundSignal: SharedFlow<Unit> = _moveToBackgroundSignal.asSharedFlow()
 
   @Volatile private var handsFreeSessionActive = false
+  @Volatile private var sessionGreetingPlayed = false
+  @Volatile private var consecutiveIdleRetries = 0
 
   init {
     viewModelScope.launch {
@@ -176,24 +179,45 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     com.example.service.AmNotificationListenerService.clearCaptured()
   }
 
-  fun startVoiceCapture() {
+  fun startVoiceCapture(resetRetries: Boolean = true) {
     refreshDeviceStatus()
+    val status = LicenseManager.evaluateStatus(preferences.value, System.currentTimeMillis())
+    if (!status.isLicensedActive && !status.isTrialActive) {
+      _aiError.value = "24-hour free trial expired. Please activate your license key to continue."
+      return
+    }
     if (!_permissions.value.microphoneGranted) {
       _aiError.value = "Please grant Microphone permission first to speak with ${preferences.value.assistantName}."
       return
+    }
+    if (resetRetries) {
+      consecutiveIdleRetries = 0
     }
     _aiError.value = null
     handsFreeSessionActive = preferences.value.handsFreeAutoListen
     voiceController.startListening(
       language = preferences.value.voiceLanguage,
       onResult = { transcript ->
+        consecutiveIdleRetries = 0
         if (transcript.isNotBlank()) {
           submitCommandOrChat(transcript, fromVoice = true)
         }
       },
-      onError = { msg ->
-        handsFreeSessionActive = false
-        _statusBanner.value = msg
+      onError = { msg, retryable ->
+        if (retryable && handsFreeSessionActive && consecutiveIdleRetries < 8) {
+          consecutiveIdleRetries++
+          viewModelScope.launch {
+            delay(450L)
+            if (handsFreeSessionActive && !_isGenerating.value && !voiceController.isSpeaking.value) {
+              startVoiceCapture(resetRetries = false)
+            }
+          }
+        } else {
+          handsFreeSessionActive = false
+          if (!retryable) {
+            _statusBanner.value = msg
+          }
+        }
       },
     )
   }
@@ -208,37 +232,50 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     voiceController.stopSpeaking()
   }
 
-  fun triggerAutoStartGreeting() {
-    refreshDeviceStatus()
-    val prefs = preferences.value
-    handsFreeSessionActive = prefs.handsFreeAutoListen && _permissions.value.microphoneGranted
-    val greeting =
-      when (prefs.voiceLanguage) {
-        VoiceLanguage.URDU ->
-          "السلام علیکم ${prefs.userName}! میں ${prefs.assistantName} ہوں۔ اب میں آپ کی بات سن رہی ہوں، بتائیں میں آپ کی کیا مدد کروں؟"
-        VoiceLanguage.HINDI ->
-          "नमस्ते ${prefs.userName}! मैं ${prefs.assistantName} हूँ। बताइए, मैं आपकी क्या मदद करूँ?"
-        VoiceLanguage.ARABIC ->
-          "السلام عليكم ${prefs.userName}! أنا ${prefs.assistantName}. كيف يمكنني مساعدتك الآن؟"
-        VoiceLanguage.PUNJABI ->
-          "السلام علیکم ${prefs.userName}! میں ${prefs.assistantName} آں، دسو میں تہاڈی کی مدد کراں؟"
-        VoiceLanguage.ENGLISH_HINGLISH ->
-          "Assalam-o-Alaikum ${prefs.userName}! I am ${prefs.assistantName}, listening now. How can I help you?"
+  fun triggerAutoStartGreetingIfNeeded() {
+    if (sessionGreetingPlayed) return
+    sessionGreetingPlayed = true
+    viewModelScope.launch {
+      // Wait for DataStore preferences to load user's real saved name & assistant name
+      val prefs = prefsRepository.preferences.first()
+      refreshDeviceStatus()
+      val status = LicenseManager.evaluateStatus(prefs, System.currentTimeMillis())
+      if (!status.isLicensedActive && !status.isTrialActive) {
+        _aiError.value = "Your 24-hour free trial has ended. Tap Activate above to unlock AM AI."
+        return@launch
       }
-    _statusBanner.value = "${prefs.assistantName} ready · Urdu Hands-Free"
-    voiceController.speak(
-      text = greeting,
-      language = prefs.voiceLanguage,
-      speed = prefs.ttsSpeed,
-      pitch = prefs.ttsPitch,
-      voiceStyle = prefs.ttsVoiceStyle,
-      muted = prefs.ttsMuted,
-      onDone = {
-        if (handsFreeSessionActive && !preferences.value.ttsMuted && _permissions.value.microphoneGranted) {
-          startVoiceCapture()
+      handsFreeSessionActive = prefs.handsFreeAutoListen && _permissions.value.microphoneGranted
+      val greeting =
+        when (prefs.voiceLanguage) {
+          VoiceLanguage.URDU ->
+            "السلام علیکم ${prefs.userName}۔ میں آپ کا اے آئی اسسٹنٹ ${prefs.assistantName} ہوں۔ بتائیں میں آپ کی کیا مدد کر سکتا ہوں؟"
+          VoiceLanguage.HINDI ->
+            "नमस्ते ${prefs.userName}। मैं आपका एआई असिस्टेंट ${prefs.assistantName} हूँ। बताइए मैं आपकी क्या मदद कर सकता हूँ?"
+          VoiceLanguage.ARABIC ->
+            "السلام عليكم ${prefs.userName}. أنا مساعدك الذكي ${prefs.assistantName}. كيف يمكنني مساعدتك الآن؟"
+          VoiceLanguage.PUNJABI ->
+            "السلام علیکم ${prefs.userName}۔ میں تہاڈا اے آئی اسسٹنٹ ${prefs.assistantName} آں، دسو میں تہاڈی کی مدد کر سکدا آں؟"
+          VoiceLanguage.ENGLISH_HINGLISH ->
+            "Assalam o Alaikum ${prefs.userName}. I am your AI assistant ${prefs.assistantName}. How can I help you today?"
         }
-      },
-    )
+      _statusBanner.value = "${prefs.assistantName} ready · Speak anytime"
+      voiceController.speak(
+        text = greeting,
+        language = prefs.voiceLanguage,
+        speed = prefs.ttsSpeed,
+        pitch = prefs.ttsPitch,
+        voiceStyle = prefs.ttsVoiceStyle,
+        muted = prefs.ttsMuted,
+        onDone = {
+          if (handsFreeSessionActive && !preferences.value.ttsMuted && _permissions.value.microphoneGranted) {
+            startVoiceCapture()
+          }
+        },
+      )
+      if (prefs.ttsMuted && handsFreeSessionActive && _permissions.value.microphoneGranted) {
+        startVoiceCapture()
+      }
+    }
   }
 
   fun speakText(text: String) {
@@ -276,6 +313,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   fun submitCommandOrChat(rawText: String, fromVoice: Boolean = false) {
     val input = rawText.trim()
     if (input.isEmpty() || _isGenerating.value) return
+
+    val status = LicenseManager.evaluateStatus(preferences.value, System.currentTimeMillis())
+    if (!status.isLicensedActive && !status.isTrialActive) {
+      _aiError.value = "24-hour free trial expired. Please activate AM AI with a license key."
+      return
+    }
 
     viewModelScope.launch {
       _aiError.value = null
@@ -398,12 +441,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           _aiError.value = "Assistant returned an empty response."
         }
       } catch (e: TimeoutCancellationException) {
-        Log.e(TAG, "Gemini streaming timed out", e)
+        Log.e(TAG, "AI streaming timed out", e)
         _aiError.value = "Request timed out after 60 seconds. Please try again."
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
-        Log.e(TAG, "Gemini assistant error", e)
+        Log.e(TAG, "AI assistant error", e)
         _aiError.value = e.localizedMessage ?: "Assistant failed to generate a reply."
       } finally {
         _streamingReply.value = null
@@ -564,19 +607,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   fun verifyAndSaveUserApiKey(apiKey: String, onResult: (Boolean, String?) -> Unit) {
     val clean = apiKey.trim()
     if (clean.isEmpty()) {
-      viewModelScope.launch {
-        prefsRepository.updateUserApiKey("")
-        onResult(true, "Switched to built-in Gemini AI.")
-      }
+      onResult(false, "Please paste your Google AI Studio or OpenAI API key first.")
       return
     }
     viewModelScope.launch {
       val result = geminiService.verifyUserApiKey(clean)
       if (result.isSuccess) {
         prefsRepository.updateUserApiKey(clean)
-        onResult(true, "Google AI Studio API key verified & saved.")
+        onResult(true, "API key verified and saved.")
       } else {
-        onResult(false, result.exceptionOrNull()?.localizedMessage ?: "API key check failed.")
+        onResult(false, result.exceptionOrNull()?.localizedMessage ?: "API key verification failed.")
       }
     }
   }
@@ -644,6 +684,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       is LicenseVerificationResult.Valid -> {
         viewModelScope.launch {
           prefsRepository.saveActivatedLicense(res.normalizedKey, res.durationLabel, res.expiresAtMs)
+          _aiError.value = null
           onResult(true, "Activated ${res.durationLabel} license for $uid!")
         }
       }
@@ -683,10 +724,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun completeOnboarding(startGreeting: Boolean = true) {
+    sessionGreetingPlayed = false
     viewModelScope.launch {
       prefsRepository.setOnboardingCompleted(true)
       if (startGreeting) {
-        triggerAutoStartGreeting()
+        triggerAutoStartGreetingIfNeeded()
       }
     }
   }

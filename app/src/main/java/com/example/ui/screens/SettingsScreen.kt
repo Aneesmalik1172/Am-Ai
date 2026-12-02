@@ -253,13 +253,13 @@ fun SettingsScreen(
       }
     }
 
-    SettingsSectionCard(title = "GOOGLE AI STUDIO API KEY") {
+    SettingsSectionCard(title = "AI API KEY (GEMINI / OPENAI)") {
       Text(
         text =
-          if (preferences.userApiKey.isNotBlank()) "Using your personal Google AI Studio API key."
-          else "Currently using built-in Gemini AI. Add your own key for personal quota.",
+          if (preferences.userApiKey.isNotBlank()) "Personal Gemini / OpenAI API key active."
+          else "No API key saved yet. Tap Get Key or paste your API key below.",
         style = MaterialTheme.typography.bodySmall,
-        color = if (preferences.userApiKey.isNotBlank()) EmeraldAccent else SkyCyan,
+        color = if (preferences.userApiKey.isNotBlank()) EmeraldAccent else AmberTrial,
       )
       Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         OutlinedTextField(
@@ -268,7 +268,7 @@ fun SettingsScreen(
             apiKeyInput = it
             apiKeyStatus = null
           },
-          placeholder = { Text("Paste Google AI Studio key") },
+          placeholder = { Text("Paste Gemini or OpenAI key") },
           singleLine = true,
           visualTransformation = PasswordVisualTransformation(),
           colors =
@@ -322,7 +322,7 @@ fun SettingsScreen(
           if (apiKeyBusy) {
             CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
           } else {
-            Text(if (apiKeyInput.isBlank()) "Use Built-in" else "Save Key")
+            Text("Save Key")
           }
         }
       }
