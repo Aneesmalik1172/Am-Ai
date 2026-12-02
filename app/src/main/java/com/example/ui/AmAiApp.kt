@@ -516,6 +516,7 @@ fun AmAiApp(
               onAddMemory = vm::addMemory,
               onTogglePinned = vm::toggleMemoryPinned,
               onToggleCompleted = vm::toggleTaskCompleted,
+              onListenMemory = vm::speakText,
               onDeleteMemory = vm::deleteMemory,
               onClearAll = vm::clearAllMemories,
             )
@@ -539,6 +540,7 @@ fun AmAiApp(
               loading = workspaceLoading,
               error = workspaceError,
               onGenerate = vm::runWorkspaceGeneration,
+              onListenOutput = vm::speakText,
             )
 
           AppDestination.DOCUMENTS ->
@@ -548,6 +550,7 @@ fun AmAiApp(
               loading = workspaceLoading,
               error = workspaceError,
               onGenerate = vm::runWorkspaceGeneration,
+              onListenOutput = vm::speakText,
             )
 
           AppDestination.CODING ->
@@ -557,6 +560,7 @@ fun AmAiApp(
               loading = workspaceLoading,
               error = workspaceError,
               onGenerate = vm::runWorkspaceGeneration,
+              onListenOutput = vm::speakText,
             )
 
           AppDestination.STUDY ->
@@ -566,6 +570,7 @@ fun AmAiApp(
               loading = workspaceLoading,
               error = workspaceError,
               onGenerate = vm::runWorkspaceGeneration,
+              onListenOutput = vm::speakText,
             )
 
           AppDestination.MARKETS ->
@@ -575,6 +580,7 @@ fun AmAiApp(
               loading = workspaceLoading,
               error = workspaceError,
               onGenerate = vm::runWorkspaceGeneration,
+              onListenOutput = vm::speakText,
             )
 
           AppDestination.SETTINGS ->

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.util.Base64
+import com.example.BuildConfig
 import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
 import com.example.data.VoiceProvider
@@ -39,8 +40,29 @@ object CloudVoiceService {
   private const val DEFAULT_ELEVENLABS_FEMALE = "21m00Tcm4TlvDq8ikWAM" // Rachel
   private const val DEFAULT_ELEVENLABS_MALE = "pNInz6obpgDQGcFmaJgB" // Adam
 
+  fun sanitizeConfiguredKey(raw: String?): String {
+    val clean = raw?.trim().orEmpty()
+    if (
+      clean.isEmpty() ||
+        clean.equals("your_elevenlabs_api_key_here", ignoreCase = true) ||
+        clean.equals("ELEVENLABS_API_KEY_DEFAULT_VALUE", ignoreCase = true) ||
+        clean.equals("your_api_key_here", ignoreCase = true)
+    ) {
+      return ""
+    }
+    return clean
+  }
+
+  fun resolveDefaultBuildVoiceConfig(): Pair<VoiceProvider, String> {
+    val elevenKey = sanitizeConfiguredKey(BuildConfig.ELEVENLABS_API_KEY)
+    if (elevenKey.isNotEmpty()) {
+      return (inferProviderFromKey(elevenKey) ?: VoiceProvider.ELEVENLABS) to elevenKey
+    }
+    return VoiceProvider.LOCAL_DEFAULT to ""
+  }
+
   fun inferProviderFromKey(rawKey: String): VoiceProvider? {
-    val clean = rawKey.trim()
+    val clean = sanitizeConfiguredKey(rawKey)
     return when {
       clean.startsWith("sk-") && !clean.startsWith("sk_") -> VoiceProvider.OPENAI_TTS
       clean.startsWith("sk_") -> VoiceProvider.ELEVENLABS
@@ -186,22 +208,48 @@ object CloudVoiceService {
         setRequestProperty("xi-api-key", apiKey)
         setRequestProperty("Accept", "application/json")
       }
+    var voicesReadMissingPerm = false
+    var errMsg = ""
+    var code = 0
     try {
-      val code = conn.responseCode
-      if (code !in 200..299) {
-        val err = readStreamSafe(conn.errorStream)
-        val msg = parseJsonError(err).ifBlank { "ElevenLabs rejected API key (HTTP $code)." }
-        throw CloudVoiceException(
-          httpCode = code,
-          isAuthOrExpired = isAuthHttpCode(code),
-          message = msg,
-        )
+      code = conn.responseCode
+      if (code in 200..299) {
+        val voiceNote = if (customVoiceId.isNotBlank()) " (Voice ID: ${customVoiceId.take(10)}…)" else ""
+        return "ElevenLabs Neural Voice verified and activated$voiceNote."
       }
-      val voiceNote = if (customVoiceId.isNotBlank()) " (Voice ID: ${customVoiceId.take(10)}…)" else ""
-      return "ElevenLabs Neural Voice verified and activated$voiceNote."
+      val err = readStreamSafe(conn.errorStream)
+      errMsg = parseJsonError(err).ifBlank { "ElevenLabs rejected API key (HTTP $code)." }
+      voicesReadMissingPerm =
+        (code == 401 || code == 403) &&
+          (err.contains("missing_permissions", ignoreCase = true) ||
+            err.contains("permission", ignoreCase = true))
     } finally {
       conn.disconnect()
     }
+
+    if (voicesReadMissingPerm) {
+      // Key may be scoped strictly to text-to-speech; verify directly with a lightweight synthesis probe.
+      val probeFile = File.createTempFile("amai_probe_", ".mp3")
+      return try {
+        synthesizeElevenLabsWithVoice(
+          apiKey = apiKey,
+          text = "Hi",
+          speed = 1.0f,
+          voiceId = customVoiceId.trim().ifBlank { DEFAULT_ELEVENLABS_FEMALE },
+          outFile = probeFile,
+        )
+        val voiceNote = if (customVoiceId.isNotBlank()) " (Voice ID: ${customVoiceId.take(10)}…)" else ""
+        "ElevenLabs Neural Voice verified and activated$voiceNote."
+      } finally {
+        probeFile.delete()
+      }
+    }
+
+    throw CloudVoiceException(
+      httpCode = code,
+      isAuthOrExpired = isAuthHttpCode(code),
+      message = errMsg,
+    )
   }
 
   private fun verifyGoogleCloudTtsKey(apiKey: String): String {
@@ -283,10 +331,52 @@ object CloudVoiceService {
     customVoiceId: String,
     outFile: File,
   ) {
-    val voiceId =
+    val primaryVoiceId =
       customVoiceId.trim().ifBlank {
         if (voiceStyle == TtsVoiceStyle.MALE_DEEP) DEFAULT_ELEVENLABS_MALE else DEFAULT_ELEVENLABS_FEMALE
       }
+    try {
+      synthesizeElevenLabsWithVoice(apiKey, text, speed, primaryVoiceId, outFile)
+    } catch (e: CloudVoiceException) {
+      if (e.httpCode == 404 && customVoiceId.isBlank()) {
+        val fallbackVoiceId = fetchFirstAvailableElevenLabsVoice(apiKey)
+        if (!fallbackVoiceId.isNullOrBlank() && fallbackVoiceId != primaryVoiceId) {
+          synthesizeElevenLabsWithVoice(apiKey, text, speed, fallbackVoiceId, outFile)
+          return
+        }
+      }
+      throw e
+    }
+  }
+
+  private fun fetchFirstAvailableElevenLabsVoice(apiKey: String): String? {
+    return runCatching {
+      val conn =
+        (URL(ELEVENLABS_VOICES_URL).openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          connectTimeout = 8_000
+          readTimeout = 10_000
+          setRequestProperty("xi-api-key", apiKey)
+          setRequestProperty("Accept", "application/json")
+        }
+      try {
+        if (conn.responseCode !in 200..299) return@runCatching null
+        val body = readStreamSafe(conn.inputStream)
+        val voices = JSONObject(body).optJSONArray("voices") ?: return@runCatching null
+        voices.optJSONObject(0)?.optString("voice_id")?.trim()?.takeIf { it.isNotEmpty() }
+      } finally {
+        conn.disconnect()
+      }
+    }.getOrNull()
+  }
+
+  private fun synthesizeElevenLabsWithVoice(
+    apiKey: String,
+    text: String,
+    speed: Float,
+    voiceId: String,
+    outFile: File,
+  ) {
     val payload =
       JSONObject()
         .put("text", text)
@@ -402,7 +492,7 @@ object CloudVoiceService {
     }
   }
 
-  private fun isAuthHttpCode(code: Int): Boolean = code == 401 || code == 402 || code == 403 || code == 429
+  private fun isAuthHttpCode(code: Int): Boolean = code == 401 || code == 402 || code == 403
 
   private fun readStreamSafe(stream: java.io.InputStream?): String {
     if (stream == null) return ""

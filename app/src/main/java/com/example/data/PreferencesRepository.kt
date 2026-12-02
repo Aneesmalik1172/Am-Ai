@@ -12,6 +12,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.service.CloudVoiceService
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -228,24 +229,34 @@ class PreferencesRepository(private val context: Context) {
         if (e is IOException) emit(emptyPreferences()) else throw e
       }
       .map { prefs ->
-      AssistantPreferences(
-        userName = prefs[userNameKey]?.takeIf { it.isNotBlank() } ?: "Sir",
-        assistantName = prefs[assistantNameKey]?.takeIf { it.isNotBlank() } ?: "AM",
-        mood = enumValues<AssistantMood>().firstOrNull { it.name == prefs[moodKey] } ?: AssistantMood.ASSISTANT,
-        voiceLanguage =
-          enumValues<VoiceLanguage>().firstOrNull { it.name == prefs[voiceLangKey] }
-            ?: VoiceLanguage.URDU,
-        ttsMuted = prefs[ttsMutedKey] ?: false,
-        ttsSpeed = (prefs[ttsSpeedKey] ?: 1.0f).coerceIn(0.6f, 1.8f),
-        ttsPitch = (prefs[ttsPitchKey] ?: 1.0f).coerceIn(0.6f, 1.6f),
-        ttsVoiceStyle =
-          enumValues<TtsVoiceStyle>().firstOrNull { it.name == prefs[ttsVoiceStyleKey] }
-            ?: TtsVoiceStyle.FEMALE_BALANCED,
-        voiceProvider =
-          enumValues<VoiceProvider>().firstOrNull { it.name == prefs[voiceProviderKey] }
-            ?: VoiceProvider.LOCAL_DEFAULT,
-        customVoiceApiKey = prefs[customVoiceApiKeyPref] ?: "",
-        customVoiceId = prefs[customVoiceIdKey] ?: "",
+        val buildVoice = CloudVoiceService.resolveDefaultBuildVoiceConfig()
+        val savedProviderRaw = prefs[voiceProviderKey]
+        val savedKey = prefs[customVoiceApiKeyPref]?.trim().orEmpty()
+        val resolvedProvider =
+          enumValues<VoiceProvider>().firstOrNull { it.name == savedProviderRaw }
+            ?: buildVoice.first
+        val resolvedVoiceKey =
+          when {
+            savedKey.isNotBlank() -> savedKey
+            resolvedProvider == buildVoice.first -> buildVoice.second
+            else -> ""
+          }
+        AssistantPreferences(
+          userName = prefs[userNameKey]?.takeIf { it.isNotBlank() } ?: "Sir",
+          assistantName = prefs[assistantNameKey]?.takeIf { it.isNotBlank() } ?: "AM",
+          mood = enumValues<AssistantMood>().firstOrNull { it.name == prefs[moodKey] } ?: AssistantMood.ASSISTANT,
+          voiceLanguage =
+            enumValues<VoiceLanguage>().firstOrNull { it.name == prefs[voiceLangKey] }
+              ?: VoiceLanguage.URDU,
+          ttsMuted = prefs[ttsMutedKey] ?: false,
+          ttsSpeed = (prefs[ttsSpeedKey] ?: 1.0f).coerceIn(0.6f, 1.8f),
+          ttsPitch = (prefs[ttsPitchKey] ?: 1.0f).coerceIn(0.6f, 1.6f),
+          ttsVoiceStyle =
+            enumValues<TtsVoiceStyle>().firstOrNull { it.name == prefs[ttsVoiceStyleKey] }
+              ?: TtsVoiceStyle.FEMALE_BALANCED,
+          voiceProvider = resolvedProvider,
+          customVoiceApiKey = resolvedVoiceKey,
+          customVoiceId = prefs[customVoiceIdKey] ?: "",
         handsFreeAutoListen = prefs[handsFreeKey] ?: true,
         backgroundServiceEnabled = prefs[bgServiceKey] ?: false,
         floatingOverlayEnabled = prefs[overlayKey] ?: false,

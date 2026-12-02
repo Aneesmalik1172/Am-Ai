@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Psychology
@@ -73,6 +74,7 @@ fun MemoriesScreen(
   onAddMemory: (MemoryTab, String, String, String) -> Unit,
   onTogglePinned: (MemoryItem) -> Unit,
   onToggleCompleted: (MemoryItem) -> Unit,
+  onListenMemory: (String) -> Unit,
   onDeleteMemory: (String) -> Unit,
   onClearAll: () -> Unit,
   modifier: Modifier = Modifier,
@@ -309,6 +311,21 @@ fun MemoriesScreen(
                       color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                   }
+                }
+                IconButton(
+                  onClick = {
+                    val spoken =
+                      listOf(item.title, item.content)
+                        .filter { it.isNotBlank() }
+                        .joinToString(". ")
+                    onListenMemory(spoken)
+                  },
+                ) {
+                  Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = "Listen to memory",
+                    tint = SkyCyan,
+                  )
                 }
                 IconButton(onClick = { onTogglePinned(item) }) {
                   Icon(

@@ -139,6 +139,8 @@ class VoiceController(context: Context) {
   @Volatile private var bargeInThread: Thread? = null
 
   init {
+    val (defaultProvider, defaultKey) = CloudVoiceService.resolveDefaultBuildVoiceConfig()
+    updateCustomVoiceConfig(provider = defaultProvider, apiKey = defaultKey, customVoiceId = "")
     initTtsEngine(preferredEngine = GOOGLE_TTS_ENGINE, allowDefaultFallback = true)
     registerConnectivityMonitor()
   }

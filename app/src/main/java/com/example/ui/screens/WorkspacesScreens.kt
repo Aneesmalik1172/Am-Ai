@@ -24,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Code
@@ -77,6 +78,7 @@ fun WorkspaceHostScreen(
   loading: Boolean,
   error: String?,
   onGenerate: (String) -> Unit,
+  onListenOutput: (String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -309,13 +311,20 @@ fun WorkspaceHostScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Text("WORKSPACE OUTPUT", style = MaterialTheme.typography.labelSmall, color = SkyCyan, fontWeight = FontWeight.Bold)
-            IconButton(
-              onClick = {
-                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cb.setPrimaryClip(ClipData.newPlainText("AM AI Workspace", output))
-              },
-            ) {
-              Icon(Icons.Filled.ContentCopy, contentDescription = "Copy output", tint = NeonCyan)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+              IconButton(
+                onClick = { onListenOutput(output) },
+              ) {
+                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "Listen to output", tint = SkyCyan)
+              }
+              IconButton(
+                onClick = {
+                  val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                  cb.setPrimaryClip(ClipData.newPlainText("AM AI Workspace", output))
+                },
+              ) {
+                Icon(Icons.Filled.ContentCopy, contentDescription = "Copy output", tint = NeonCyan)
+              }
             }
           }
           Text(output, style = MaterialTheme.typography.bodyMedium, color = Color.White)
