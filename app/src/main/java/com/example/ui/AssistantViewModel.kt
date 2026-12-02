@@ -279,14 +279,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         voiceStyle = prefs.ttsVoiceStyle,
         muted = prefs.ttsMuted,
         onDone = {
-          if (handsFreeSessionActive && !preferences.value.ttsMuted && _permissions.value.microphoneGranted) {
+          if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
             startVoiceCapture()
           }
         },
       )
-      if (prefs.ttsMuted && handsFreeSessionActive && _permissions.value.microphoneGranted) {
-        startVoiceCapture()
-      }
     }
   }
 
@@ -634,11 +631,17 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   fun updateMood(mood: AssistantMood) {
-    viewModelScope.launch { prefsRepository.updateMood(mood) }
+    viewModelScope.launch {
+      prefsRepository.updateMood(mood)
+      _statusBanner.value = "Mood: ${mood.label} (${mood.subtitle})"
+    }
   }
 
   fun updateVoiceLanguage(language: VoiceLanguage) {
-    viewModelScope.launch { prefsRepository.updateVoiceLanguage(language) }
+    viewModelScope.launch {
+      prefsRepository.updateVoiceLanguage(language)
+      _statusBanner.value = "Language: ${language.label}"
+    }
   }
 
   fun updateTtsSettings(muted: Boolean, speed: Float, pitch: Float, style: TtsVoiceStyle) {

@@ -2,6 +2,7 @@ package com.example.service
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -55,6 +56,7 @@ class VoiceController(context: Context) {
   @Volatile private var onUtteranceDoneCallback: (() -> Unit)? = null
 
   private var pendingListenRunnable: Runnable? = null
+  private var lastPartialCaptured: String = ""
   private var onFinalResultCallback: ((String) -> Unit)? = null
   private var onSpeechErrorCallback: ((message: String, retryable: Boolean) -> Unit)? = null
 
@@ -66,6 +68,15 @@ class VoiceController(context: Context) {
             val engine = tts
             if (status == TextToSpeech.SUCCESS && engine != null) {
               ttsReady = true
+              try {
+                engine.setAudioAttributes(
+                  AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+                )
+              } catch (_: Exception) {
+              }
               selectBestVoiceForLanguage(engine, VoiceLanguage.URDU, TtsVoiceStyle.FEMALE_BALANCED)
               try {
                 engine.setOnUtteranceProgressListener(
@@ -161,6 +172,7 @@ class VoiceController(context: Context) {
     fallbackTried: Boolean,
   ) {
     try {
+      lastPartialCaptured = ""
       try {
         speechRecognizer?.cancel()
         speechRecognizer?.destroy()
@@ -172,6 +184,7 @@ class VoiceController(context: Context) {
           override fun onReadyForSpeech(params: Bundle?) {
             _isListening.value = true
             _partialTranscript.value = ""
+            lastPartialCaptured = ""
           }
 
           override fun onBeginningOfSpeech() {}
@@ -192,21 +205,35 @@ class VoiceController(context: Context) {
             _isListening.value = false
             _voiceAmplitude.value = 0f
 
-            // Auto-recover seamlessly from transient SpeechRecognizer code 11 / 8 / 12
+            // If partial speech was already heard before timeout/no-match, deliver it instead of dropping it
+            val isSilenceOrNoMatch =
+              error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+            if (isSilenceOrNoMatch && lastPartialCaptured.isNotBlank()) {
+              val rescued = lastPartialCaptured
+              lastPartialCaptured = ""
+              _partialTranscript.value = rescued
+              onFinalResultCallback?.invoke(rescued)
+              return
+            }
+
+            // Auto-recover seamlessly from SpeechRecognizer code 11 / 8 / 12
             val isServerOrLangError =
               error == 11 || // SpeechRecognizer.ERROR_SERVER_DISCONNECTED
                 error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
                 error == 12 // SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
             if (isServerOrLangError && !fallbackTried) {
-              val nextTag = if (bcp47.startsWith("ur")) "en-IN" else bcp47
+              val nextTag =
+                when {
+                  bcp47.equals("ur-PK", ignoreCase = true) -> "ur-IN"
+                  bcp47.startsWith("ur", ignoreCase = true) -> "en-IN"
+                  else -> "en-US"
+                }
               Log.w(TAG, "Recovering from SpeechRecognizer error $error with tag $nextTag")
-              scheduleListenInternal(bcp47 = nextTag, fallbackTried = true, delayMs = 450L)
+              scheduleListenInternal(bcp47 = nextTag, fallbackTried = true, delayMs = 400L)
               return
             }
 
-            val isSilenceOrNoMatch =
-              error == SpeechRecognizer.ERROR_NO_MATCH ||
-                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
             val msg =
               when (error) {
                 SpeechRecognizer.ERROR_NO_MATCH -> "Listening again…"
@@ -230,7 +257,8 @@ class VoiceController(context: Context) {
             _isListening.value = false
             _voiceAmplitude.value = 0f
             val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            val best = matches?.firstOrNull()?.trim().orEmpty()
+            val best = matches?.firstOrNull()?.trim().orEmpty().ifEmpty { lastPartialCaptured }
+            lastPartialCaptured = ""
             _partialTranscript.value = best
             if (best.isNotEmpty()) {
               onFinalResultCallback?.invoke(best)
@@ -243,6 +271,7 @@ class VoiceController(context: Context) {
             val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             val partial = matches?.firstOrNull()?.trim().orEmpty()
             if (partial.isNotEmpty()) {
+              lastPartialCaptured = partial
               _partialTranscript.value = partial
             }
           }
@@ -340,9 +369,12 @@ class VoiceController(context: Context) {
         val wantMale = voiceStyle == TtsVoiceStyle.MALE_DEEP
         val bestVoice =
           matching.maxByOrNull { v ->
+            // Prefer high/very-high quality natural neural voices over robotic legacy voices
             var score = v.quality
-            if (!v.isNetworkConnectionRequired) score += 200
-            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") score += 150
+            if (v.quality >= Voice.QUALITY_HIGH) score += 250
+            if (v.name.contains("network", ignoreCase = true) && v.quality >= Voice.QUALITY_HIGH) score += 90
+            if (!v.isNetworkConnectionRequired) score += 25
+            if (v.locale?.country.equals("PK", ignoreCase = true) && langCode == "ur") score += 160
             val nameLower = v.name.lowercase()
             if (wantMale && (nameLower.contains("male") || nameLower.contains("-m-") || nameLower.contains("iom") || nameLower.contains("urm"))) {
               score += 80
@@ -354,7 +386,10 @@ class VoiceController(context: Context) {
             }
             score
           }
-        if (bestVoice != null && bestVoice.quality >= Voice.QUALITY_LOW) {
+        if (bestVoice != null &&
+          bestVoice.quality >= Voice.QUALITY_LOW &&
+          bestVoice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
+        ) {
           val res =
             try {
               engine.setVoice(bestVoice)
@@ -406,19 +441,21 @@ class VoiceController(context: Context) {
 
       val adjustedPitch =
         when (req.voiceStyle) {
-          TtsVoiceStyle.MALE_DEEP -> (req.pitch * 0.88f).coerceIn(0.65f, 1.45f)
-          TtsVoiceStyle.FEMALE_BALANCED -> (req.pitch * 1.03f).coerceIn(0.65f, 1.5f)
+          TtsVoiceStyle.MALE_DEEP -> (req.pitch * 0.90f).coerceIn(0.65f, 1.45f)
+          TtsVoiceStyle.FEMALE_BALANCED -> (req.pitch * 1.02f).coerceIn(0.65f, 1.5f)
         }
 
       // Smooth human cadence without choppy staccato pauses
-      val fluentSpeed = (req.speed * 0.98f).coerceIn(0.7f, 1.6f)
+      val fluentSpeed = (req.speed * 0.98f).coerceIn(0.75f, 1.5f)
       engine.setSpeechRate(fluentSpeed)
       engine.setPitch(adjustedPitch)
 
       val cleanText =
         req.text
-          .replace(Regex("""[*_`#>•·—]"""), " ")
-          .replace(Regex("""\n+"""), " ")
+          .replace(Regex("""https?://\S+"""), "")
+          .replace(Regex("""[*_`#>•·—|]"""), " ")
+          .replace(Regex("""\s*-\s+"""), ", ")
+          .replace(Regex("""\n+"""), "۔ ")
           .replace(Regex("""\s+"""), " ")
           .trim()
           .take(1800)

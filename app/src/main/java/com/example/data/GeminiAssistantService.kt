@@ -70,7 +70,15 @@ class GeminiAssistantService {
     }
   }
 
-  private fun discoverBestGeminiModel(apiKey: String): String {
+  private fun discoverCandidateGeminiModels(apiKey: String): List<String> {
+    val defaultChain =
+      listOf(
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.0-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash-lite",
+      )
     val conn =
       (URL("$GEMINI_BASE_URL/models").openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
@@ -86,7 +94,7 @@ class GeminiAssistantService {
         throw IllegalStateException(msg.ifBlank { "Google AI Studio rejected this key (HTTP $code)." })
       }
       val body = readStreamSafe(conn.inputStream)
-      val models = JSONObject(body).optJSONArray("models") ?: return "gemini-3.5-flash-lite"
+      val models = JSONObject(body).optJSONArray("models") ?: return defaultChain
       val available = mutableListOf<String>()
       for (i in 0 until models.length()) {
         val obj = models.optJSONObject(i) ?: continue
@@ -100,9 +108,15 @@ class GeminiAssistantService {
         }
         if (!supportsGenerate) continue
         val rawName = obj.optString("name").removePrefix("models/").trim()
-        if (rawName.contains("gemini", ignoreCase = true) &&
-          !rawName.contains("embedding", ignoreCase = true) &&
-          !rawName.contains("aqa", ignoreCase = true)
+        val lower = rawName.lowercase()
+        if (lower.contains("gemini") &&
+          !lower.contains("embedding") &&
+          !lower.contains("aqa") &&
+          !lower.contains("imagen") &&
+          !lower.contains("veo") &&
+          !lower.contains("tts") &&
+          !lower.contains("1.0") &&
+          !lower.contains("1.5")
         ) {
           available.add(rawName)
         }
@@ -114,20 +128,32 @@ class GeminiAssistantService {
           "gemini-3.5-flash",
           "gemini-3.0-flash",
           "gemini-2.5-flash-lite",
-          "gemini-2.5-flash",
+          "gemini-2.5-pro",
           "gemini-2.0-flash-lite",
           "gemini-2.0-flash",
         )
+      val ordered = LinkedHashSet<String>()
       for (pref in preferredOrder) {
         val exact = available.firstOrNull { it.equals(pref, ignoreCase = true) }
-        if (exact != null) return exact
+        if (exact != null) ordered.add(exact)
       }
-      return available.firstOrNull { it.contains("flash", ignoreCase = true) }
-        ?: available.firstOrNull()
-        ?: "gemini-3.5-flash-lite"
+      available
+        .filter { it.contains("flash", ignoreCase = true) && !it.equals("gemini-2.5-flash", ignoreCase = true) }
+        .forEach { ordered.add(it) }
+      available
+        .filter { !it.equals("gemini-2.5-flash", ignoreCase = true) }
+        .forEach { ordered.add(it) }
+      if (ordered.isEmpty()) {
+        ordered.addAll(defaultChain)
+      }
+      return ordered.toList()
     } finally {
       conn.disconnect()
     }
+  }
+
+  private fun discoverBestGeminiModel(apiKey: String): String {
+    return discoverCandidateGeminiModels(apiKey).firstOrNull() ?: "gemini-3.5-flash-lite"
   }
 
   fun streamAssistantReply(
@@ -170,48 +196,56 @@ class GeminiAssistantService {
       val langGuidance =
         when (voiceLanguage) {
           VoiceLanguage.URDU ->
-            "Always reply in natural, fluent, conversational Urdu script (no choppy bullet punctuation so it sounds smooth when spoken aloud)."
+            "Reply ONLY in natural, fluent, everyday spoken Urdu script (like a warm Pakistani human talking naturally). Use short smooth sentences with Urdu commas (،) and full stops (۔). Never use markdown asterisks, bullet lists, hashtags, emojis, or robotic formal phrasing."
           VoiceLanguage.ENGLISH_HINGLISH ->
-            "Match the user's language naturally (English, Roman Urdu, Urdu script, or Hindi/Hinglish)."
+            "Match the user's language naturally (English, Roman Urdu, or Hindi/Hinglish) in warm, concise spoken sentences without markdown symbols."
           VoiceLanguage.HINDI ->
-            "Respond in polite, natural Hindi (or Hinglish if the user writes in Latin script)."
+            "Respond in natural, polite, fluent conversational Hindi without markdown symbols or robotic lists."
           VoiceLanguage.ARABIC ->
-            "Respond in clear, polite, natural Arabic."
+            "Respond in clear, polite, warm conversational Arabic without markdown symbols."
           VoiceLanguage.PUNJABI ->
-            "Respond in warm, natural Punjabi mixed naturally with polite phrasing."
+            "Respond in warm, fluent, polite Punjabi without markdown symbols."
         }
 
       val actionContext =
         if (!executedActionNote.isNullOrBlank()) {
-          "Device action / screen context for this turn:\n$executedActionNote"
+          "Device action executed for this turn: $executedActionNote"
         } else {
-          "No local hardware or accessibility action was triggered for this turn."
+          "No local hardware/app action was triggered this turn."
         }
 
-      val prompt =
+      val systemPrompt =
         """
-        You are $assistantName, a helpful human-like personal AI voice & device assistant for $userName.
-        Persona style (${mood.label}): ${mood.systemInstruction}
+        You are $assistantName, a human-like personal AI voice & device assistant for $userName.
+        ACTIVE MOOD PERSONA (${mood.label}): ${mood.systemInstruction}
+        You MUST embody the ${mood.label} persona strongly in your tone, warmth, and word choice on every reply.
         $langGuidance
-        Live phone telemetry: Battery $batteryPercent%.
-        Keep voice replies concise, warm, natural, and conversational without markdown symbols.
-        
-        User's saved memories:
-        $memorySummary
-        
-        Recent live notifications:
-        $notifSummary
-        
-        $actionContext
-        
-        Recent conversation:
-        $historySnippet
-        
-        Latest user message:
-        $userInput
+        Address the user as $userName naturally when appropriate.
+        Keep voice replies concise (1 to 4 flowing sentences unless asked for detail) so Text-to-Speech sounds smooth and human.
         """.trimIndent()
 
-      streamWithAutoProvider(apiKey = cleanKey, prompt = prompt, bitmap = null, collector = this)
+      val userTurnPrompt =
+        """
+        [Live Context]
+        Battery: $batteryPercent%
+        $actionContext
+        Saved Memories:
+        $memorySummary
+        Recent Notifications:
+        $notifSummary
+        Recent Chat:
+        $historySnippet
+
+        User ($userName) says: $userInput
+        """.trimIndent()
+
+      streamWithAutoProvider(
+        apiKey = cleanKey,
+        systemPrompt = systemPrompt,
+        prompt = userTurnPrompt,
+        bitmap = null,
+        collector = this,
+      )
     }.flowOn(Dispatchers.IO)
 
   fun streamVisualScan(
@@ -230,8 +264,13 @@ class GeminiAssistantService {
         question.trim().ifEmpty {
           "Analyze what is visible in this image clearly, extract any key text or objects, and suggest helpful next steps."
         }
-      val fullPrompt = "You are $assistantName helping $userName. $safeQuestion"
-      streamWithAutoProvider(apiKey = cleanKey, prompt = fullPrompt, bitmap = bitmap, collector = this)
+      streamWithAutoProvider(
+        apiKey = cleanKey,
+        systemPrompt = "You are $assistantName, visual assistant for $userName. Be clear and accurate.",
+        prompt = safeQuestion,
+        bitmap = bitmap,
+        collector = this,
+      )
     }.flowOn(Dispatchers.IO)
 
   fun streamWorkspacePrompt(
@@ -244,7 +283,13 @@ class GeminiAssistantService {
         throw IllegalStateException("Please add your API key in Settings to generate content.")
       }
       try {
-        streamWithAutoProvider(apiKey = cleanKey, prompt = prompt, bitmap = null, collector = this)
+        streamWithAutoProvider(
+          apiKey = cleanKey,
+          systemPrompt = "You are an expert productivity, coding, marketing, and study workspace assistant.",
+          prompt = prompt,
+          bitmap = null,
+          collector = this,
+        )
       } catch (e: CancellationException) {
         throw e
       } catch (e: Exception) {
@@ -255,18 +300,26 @@ class GeminiAssistantService {
 
   private suspend fun streamWithAutoProvider(
     apiKey: String,
+    systemPrompt: String,
     prompt: String,
     bitmap: Bitmap?,
     collector: FlowCollector<String>,
   ) {
     if (isOpenAiKey(apiKey)) {
-      streamWithOpenAiKey(apiKey = apiKey, prompt = prompt, bitmap = bitmap, collector = collector)
+      streamWithOpenAiKey(
+        apiKey = apiKey,
+        systemPrompt = systemPrompt,
+        prompt = prompt,
+        bitmap = bitmap,
+        collector = collector,
+      )
       return
     }
     try {
       streamWithGeminiRestKey(
         apiKey = apiKey,
         modelName = cachedGeminiModel,
+        systemPrompt = systemPrompt,
         prompt = prompt,
         bitmap = bitmap,
         collector = collector,
@@ -277,26 +330,41 @@ class GeminiAssistantService {
         msg.contains("no longer available", ignoreCase = true) ||
           msg.contains("not found", ignoreCase = true) ||
           msg.contains("not supported", ignoreCase = true) ||
-          msg.contains("HTTP 404")
-      if (modelDeprecatedOrMissing) {
-        val discovered = discoverBestGeminiModel(apiKey)
-        cachedGeminiModel = discovered
-        streamWithGeminiRestKey(
-          apiKey = apiKey,
-          modelName = discovered,
-          prompt = prompt,
-          bitmap = bitmap,
-          collector = collector,
-        )
-      } else {
-        throw e
+          msg.contains("deprecated", ignoreCase = true) ||
+          msg.contains("HTTP 404") ||
+          msg.contains("HTTP 400")
+      if (!modelDeprecatedOrMissing) throw e
+
+      val candidates =
+        discoverCandidateGeminiModels(apiKey)
+          .filterNot { it.equals(cachedGeminiModel, ignoreCase = true) }
+          .take(3)
+      var lastError: Exception = e
+      for (candidate in candidates) {
+        try {
+          cachedGeminiModel = candidate
+          streamWithGeminiRestKey(
+            apiKey = apiKey,
+            modelName = candidate,
+            systemPrompt = systemPrompt,
+            prompt = prompt,
+            bitmap = bitmap,
+            collector = collector,
+          )
+          return
+        } catch (candidateErr: Exception) {
+          lastError = candidateErr
+          Log.w(TAG, "Model candidate $candidate failed: ${candidateErr.message}")
+        }
       }
+      throw lastError
     }
   }
 
   private suspend fun streamWithGeminiRestKey(
     apiKey: String,
     modelName: String,
+    systemPrompt: String,
     prompt: String,
     bitmap: Bitmap?,
     collector: FlowCollector<String>,
@@ -320,14 +388,22 @@ class GeminiAssistantService {
       }
 
     val payload =
-      JSONObject().put(
-        "contents",
-        JSONArray().put(
-          JSONObject()
-            .put("role", "user")
-            .put("parts", parts),
-        ),
-      )
+      JSONObject()
+        .put(
+          "systemInstruction",
+          JSONObject().put(
+            "parts",
+            JSONArray().put(JSONObject().put("text", systemPrompt)),
+          ),
+        )
+        .put(
+          "contents",
+          JSONArray().put(
+            JSONObject()
+              .put("role", "user")
+              .put("parts", parts),
+          ),
+        )
 
     val streamUrl = "$GEMINI_BASE_URL/models/$modelName:streamGenerateContent?alt=sse"
     withTimeout(60_000L) {
@@ -389,6 +465,7 @@ class GeminiAssistantService {
 
   private suspend fun streamWithOpenAiKey(
     apiKey: String,
+    systemPrompt: String,
     prompt: String,
     bitmap: Bitmap?,
     collector: FlowCollector<String>,
@@ -416,11 +493,9 @@ class GeminiAssistantService {
         .put("stream", true)
         .put(
           "messages",
-          JSONArray().put(
-            JSONObject()
-              .put("role", "user")
-              .put("content", contentField),
-          ),
+          JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", contentField)),
         )
 
     withTimeout(60_000L) {

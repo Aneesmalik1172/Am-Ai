@@ -40,4 +40,17 @@ class LicenseManagerTest {
     assertFalse(expiredAt24h.isTrialActive)
     assertTrue(expiredAt24h.bannerText.contains("Expired"))
   }
+
+  @Test
+  fun `all seven license durations generate and verify for matching uid`() {
+    val uid = "DEV-AB12-CD34-EF56"
+    assertTrue(LicenseDuration.entries.size == 7)
+    LicenseDuration.entries.forEach { duration ->
+      val key = LicenseManager.generateDeviceBoundKey(uid, duration)
+      val res = LicenseManager.verifyAndActivateKey(key, uid, nowMs = 5_000L)
+      assertTrue("Expected valid key for ${duration.name}", res is LicenseVerificationResult.Valid)
+      val valid = res as LicenseVerificationResult.Valid
+      assertTrue(valid.durationLabel == duration.label)
+    }
+  }
 }

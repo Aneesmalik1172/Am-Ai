@@ -122,6 +122,7 @@ import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurface
 import com.example.ui.theme.ObsidianSurfaceElevated
 import com.example.ui.theme.SkyCyan
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -203,6 +204,7 @@ fun AmAiApp(
 
   LaunchedEffect(prefs.onboardingCompleted) {
     if (prefs.onboardingCompleted) {
+      delay(260L)
       vm.triggerAutoStartGreetingIfNeeded()
     }
   }
@@ -224,7 +226,7 @@ fun AmAiApp(
       onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
       onRefreshPermissions = vm::refreshDeviceStatus,
       onEnableBackgroundService = vm::setBackgroundServiceEnabled,
-      onFinishOnboarding = { vm.completeOnboarding(startGreeting = true) },
+      onFinishOnboarding = { vm.completeOnboarding(startGreeting = false) },
     )
     return
   }
