@@ -1,0 +1,709 @@
+package com.example.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.data.AssistantMood
+import com.example.data.AssistantPreferences
+import com.example.data.AssistantRepository
+import com.example.data.BatteryStatus
+import com.example.data.ChatMessage
+import com.example.data.FeatureUpdateManager
+import com.example.data.GeminiAssistantService
+import com.example.data.MemoryItem
+import com.example.data.MemoryTab
+import com.example.data.MessageRole
+import com.example.data.PermissionStatusSnapshot
+import com.example.data.PreferencesRepository
+import com.example.data.RoutineCommandType
+import com.example.data.TtsVoiceStyle
+import com.example.data.VoiceLanguage
+import com.example.data.VoiceRoutine
+import com.example.domain.DeviceAction
+import com.example.domain.DeviceCommandParser
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
+import com.example.domain.LicenseVerificationResult
+import com.example.domain.SystemPanelType
+import com.example.service.AssistantForegroundService
+import com.example.service.DeviceCommandExecutor
+import com.example.service.VoiceController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+private const val TAG = "AssistantViewModel"
+
+class AssistantViewModel(application: Application) : AndroidViewModel(application) {
+  private val appContext = application.applicationContext
+  private val repository = AssistantRepository(appContext)
+  private val prefsRepository = PreferencesRepository(appContext)
+  private val geminiService = GeminiAssistantService()
+  private val commandExecutor = DeviceCommandExecutor(appContext)
+  val voiceController = VoiceController(appContext)
+
+  val preferences: StateFlow<AssistantPreferences> =
+    prefsRepository.preferences.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = AssistantPreferences(),
+    )
+
+  private val _nowMs = MutableStateFlow(System.currentTimeMillis())
+
+  val licenseStatus: StateFlow<LicenseUiStatus> =
+    combine(preferences, _nowMs) { prefs, now ->
+      LicenseManager.evaluateStatus(prefs, now)
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = LicenseManager.evaluateStatus(AssistantPreferences()),
+    )
+
+  val messages: StateFlow<List<ChatMessage>> =
+    repository.observeMessages().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = emptyList(),
+    )
+
+  val memories: StateFlow<List<MemoryItem>> =
+    repository.observeMemories().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = emptyList(),
+    )
+
+  val routines: StateFlow<List<VoiceRoutine>> =
+    repository.observeRoutines().stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000L),
+      initialValue = emptyList(),
+    )
+
+  val isListening: StateFlow<Boolean> = voiceController.isListening
+  val isSpeaking: StateFlow<Boolean> = voiceController.isSpeaking
+  val partialTranscript: StateFlow<String> = voiceController.partialTranscript
+  val voiceAmplitude: StateFlow<Float> = voiceController.voiceAmplitude
+  val capturedNotifications = com.example.service.AmNotificationListenerService.notifications
+  val accessibilityConnected = com.example.service.AmAccessibilityService.isConnected
+
+  private val _batteryStatus = MutableStateFlow(commandExecutor.readBatteryStatus())
+  val batteryStatus: StateFlow<BatteryStatus> = _batteryStatus.asStateFlow()
+
+  private val _permissions = MutableStateFlow(commandExecutor.readPermissionSnapshot())
+  val permissions: StateFlow<PermissionStatusSnapshot> = _permissions.asStateFlow()
+
+  private val _streamingReply = MutableStateFlow<String?>(null)
+  val streamingReply: StateFlow<String?> = _streamingReply.asStateFlow()
+
+  private val _isGenerating = MutableStateFlow(false)
+  val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
+  private val _aiError = MutableStateFlow<String?>(null)
+  val aiError: StateFlow<String?> = _aiError.asStateFlow()
+
+  private val _statusBanner = MutableStateFlow<String?>(null)
+  val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+  private val _scanStreamingText = MutableStateFlow("")
+  val scanStreamingText: StateFlow<String> = _scanStreamingText.asStateFlow()
+
+  private val _scanLoading = MutableStateFlow(false)
+  val scanLoading: StateFlow<Boolean> = _scanLoading.asStateFlow()
+
+  private val _scanError = MutableStateFlow<String?>(null)
+  val scanError: StateFlow<String?> = _scanError.asStateFlow()
+
+  private val _workspaceOutput = MutableStateFlow("")
+  val workspaceOutput: StateFlow<String> = _workspaceOutput.asStateFlow()
+
+  private val _workspaceLoading = MutableStateFlow(false)
+  val workspaceLoading: StateFlow<Boolean> = _workspaceLoading.asStateFlow()
+
+  private val _workspaceError = MutableStateFlow<String?>(null)
+  val workspaceError: StateFlow<String?> = _workspaceError.asStateFlow()
+
+  private val _moveToBackgroundSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+  val moveToBackgroundSignal: SharedFlow<Unit> = _moveToBackgroundSignal.asSharedFlow()
+
+  @Volatile private var handsFreeSessionActive = false
+
+  init {
+    viewModelScope.launch {
+      val computedUid = LicenseManager.computeDeviceUid(appContext)
+      prefsRepository.ensureDeviceUidAndTrial(computedUid, System.currentTimeMillis())
+      repository.seedDefaultRoutinesIfEmpty()
+      refreshDeviceStatus()
+    }
+    viewModelScope.launch {
+      while (isActive) {
+        delay(1_000L)
+        _nowMs.value = System.currentTimeMillis()
+      }
+    }
+  }
+
+  fun refreshDeviceStatus() {
+    _batteryStatus.value = commandExecutor.readBatteryStatus()
+    _permissions.value = commandExecutor.readPermissionSnapshot()
+    val prefs = preferences.value
+    if (prefs.backgroundServiceEnabled) {
+      AssistantForegroundService.syncService(
+        context = appContext,
+        enabled = true,
+        showOverlay = prefs.floatingOverlayEnabled && _permissions.value.overlayGranted,
+      )
+    }
+  }
+
+  fun clearCapturedNotifications() {
+    com.example.service.AmNotificationListenerService.clearCaptured()
+  }
+
+  fun startVoiceCapture() {
+    refreshDeviceStatus()
+    if (!_permissions.value.microphoneGranted) {
+      _aiError.value = "Please grant Microphone permission first to speak with ${preferences.value.assistantName}."
+      return
+    }
+    _aiError.value = null
+    handsFreeSessionActive = preferences.value.handsFreeAutoListen
+    voiceController.startListening(
+      language = preferences.value.voiceLanguage,
+      onResult = { transcript ->
+        if (transcript.isNotBlank()) {
+          submitCommandOrChat(transcript, fromVoice = true)
+        }
+      },
+      onError = { msg ->
+        handsFreeSessionActive = false
+        _statusBanner.value = msg
+      },
+    )
+  }
+
+  fun stopVoiceCapture() {
+    handsFreeSessionActive = false
+    voiceController.stopListening()
+  }
+
+  fun stopSpeaking() {
+    handsFreeSessionActive = false
+    voiceController.stopSpeaking()
+  }
+
+  fun triggerAutoStartGreeting() {
+    refreshDeviceStatus()
+    val prefs = preferences.value
+    handsFreeSessionActive = prefs.handsFreeAutoListen && _permissions.value.microphoneGranted
+    val greeting =
+      when (prefs.voiceLanguage) {
+        VoiceLanguage.URDU ->
+          "السلام علیکم ${prefs.userName}! میں ${prefs.assistantName} ہوں۔ اب میں آپ کی بات سن رہی ہوں، بتائیں میں آپ کی کیا مدد کروں؟"
+        VoiceLanguage.HINDI ->
+          "नमस्ते ${prefs.userName}! मैं ${prefs.assistantName} हूँ। बताइए, मैं आपकी क्या मदद करूँ?"
+        VoiceLanguage.ARABIC ->
+          "السلام عليكم ${prefs.userName}! أنا ${prefs.assistantName}. كيف يمكنني مساعدتك الآن؟"
+        VoiceLanguage.PUNJABI ->
+          "السلام علیکم ${prefs.userName}! میں ${prefs.assistantName} آں، دسو میں تہاڈی کی مدد کراں؟"
+        VoiceLanguage.ENGLISH_HINGLISH ->
+          "Assalam-o-Alaikum ${prefs.userName}! I am ${prefs.assistantName}, listening now. How can I help you?"
+      }
+    _statusBanner.value = "${prefs.assistantName} ready · Urdu Hands-Free"
+    voiceController.speak(
+      text = greeting,
+      language = prefs.voiceLanguage,
+      speed = prefs.ttsSpeed,
+      pitch = prefs.ttsPitch,
+      voiceStyle = prefs.ttsVoiceStyle,
+      muted = prefs.ttsMuted,
+      onDone = {
+        if (handsFreeSessionActive && !preferences.value.ttsMuted && _permissions.value.microphoneGranted) {
+          startVoiceCapture()
+        }
+      },
+    )
+  }
+
+  fun speakText(text: String) {
+    val prefs = preferences.value
+    voiceController.speak(
+      text = text,
+      language = prefs.voiceLanguage,
+      speed = prefs.ttsSpeed,
+      pitch = prefs.ttsPitch,
+      voiceStyle = prefs.ttsVoiceStyle,
+      muted = false,
+    )
+  }
+
+  fun speakGuideText(text: String) {
+    val prefs = preferences.value
+    voiceController.speak(
+      text = text,
+      language = prefs.voiceLanguage,
+      speed = prefs.ttsSpeed,
+      pitch = prefs.ttsPitch,
+      voiceStyle = prefs.ttsVoiceStyle,
+      muted = false,
+    )
+  }
+
+  fun clearBanner() {
+    _statusBanner.value = null
+  }
+
+  fun clearAiError() {
+    _aiError.value = null
+  }
+
+  fun submitCommandOrChat(rawText: String, fromVoice: Boolean = false) {
+    val input = rawText.trim()
+    if (input.isEmpty() || _isGenerating.value) return
+
+    viewModelScope.launch {
+      _aiError.value = null
+      _isGenerating.value = true
+      _streamingReply.value = ""
+
+      val prefs = preferences.value
+      var actionLabel = ""
+      var actionNote: String? = null
+      var shouldMoveToBackground = false
+      var shouldPauseHandsFree = false
+
+      val matchedRoutine =
+        routines.value.firstOrNull { r ->
+          r.enabled &&
+            (input.equals(r.triggerPhrase, ignoreCase = true) ||
+              input.lowercase().contains(r.triggerPhrase.lowercase()))
+        }
+
+      if (matchedRoutine != null) {
+        val result = executeRoutineInternal(matchedRoutine)
+        actionLabel = result.first
+        actionNote = result.second
+      } else {
+        val parsedAction = DeviceCommandParser.parse(input)
+        if (parsedAction != null) {
+          when (parsedAction) {
+            is DeviceAction.RememberFact -> {
+              repository.addMemory(
+                tab = MemoryTab.FACT,
+                category = "Personal",
+                title = parsedAction.factText.take(48),
+                content = parsedAction.factText,
+              )
+            }
+            is DeviceAction.GoToBackground -> {
+              shouldMoveToBackground = true
+              shouldPauseHandsFree = true
+              prefsRepository.setBackgroundServiceEnabled(true)
+              if (_permissions.value.overlayGranted) {
+                prefsRepository.setFloatingOverlayEnabled(true)
+              }
+              AssistantForegroundService.syncService(
+                context = appContext,
+                enabled = true,
+                showOverlay = _permissions.value.overlayGranted,
+              )
+            }
+            is DeviceAction.StopHandsFree -> {
+              shouldPauseHandsFree = true
+              handsFreeSessionActive = false
+            }
+            else -> Unit
+          }
+          val exec = commandExecutor.execute(parsedAction)
+          actionLabel = exec.actionLabel
+          actionNote = exec.assistantNote
+          if (exec.handled) {
+            _statusBanner.value = exec.actionLabel
+          }
+        }
+      }
+
+      if (shouldPauseHandsFree) {
+        handsFreeSessionActive = false
+      }
+
+      repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
+
+      val buffer = StringBuilder()
+      try {
+        geminiService
+          .streamAssistantReply(
+            userInput = input,
+            userName = prefs.userName,
+            assistantName = prefs.assistantName,
+            mood = prefs.mood,
+            voiceLanguage = prefs.voiceLanguage,
+            recentHistory = messages.value,
+            savedMemories = memories.value,
+            capturedNotifications = capturedNotifications.value,
+            batteryPercent = batteryStatus.value.percent,
+            executedActionNote = actionNote,
+            userApiKey = prefs.userApiKey,
+          )
+          .collect { accumulated ->
+            buffer.clear()
+            buffer.append(accumulated)
+            _streamingReply.value = accumulated
+          }
+
+        val finalReply = buffer.toString().trim()
+        if (finalReply.isNotEmpty()) {
+          repository.addMessage(
+            role = MessageRole.ASSISTANT,
+            text = finalReply,
+            actionLabel = actionLabel,
+          )
+          val continueListening =
+            fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree && !shouldMoveToBackground
+          voiceController.speak(
+            text = finalReply,
+            language = prefs.voiceLanguage,
+            speed = prefs.ttsSpeed,
+            pitch = prefs.ttsPitch,
+            voiceStyle = prefs.ttsVoiceStyle,
+            muted = prefs.ttsMuted,
+            onDone = {
+              if (shouldMoveToBackground) {
+                _moveToBackgroundSignal.tryEmit(Unit)
+              } else if (continueListening && handsFreeSessionActive && _permissions.value.microphoneGranted) {
+                startVoiceCapture()
+              }
+            },
+          )
+          if (shouldMoveToBackground && prefs.ttsMuted) {
+            _moveToBackgroundSignal.tryEmit(Unit)
+          }
+        } else {
+          _aiError.value = "Assistant returned an empty response."
+        }
+      } catch (e: TimeoutCancellationException) {
+        Log.e(TAG, "Gemini streaming timed out", e)
+        _aiError.value = "Request timed out after 60 seconds. Please try again."
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Gemini assistant error", e)
+        _aiError.value = e.localizedMessage ?: "Assistant failed to generate a reply."
+      } finally {
+        _streamingReply.value = null
+        _isGenerating.value = false
+        refreshDeviceStatus()
+      }
+    }
+  }
+
+  private fun executeRoutineInternal(routine: VoiceRoutine): Pair<String, String> {
+    return when (routine.commandType) {
+      RoutineCommandType.OPEN_APP.name -> {
+        val res = commandExecutor.execute(DeviceAction.OpenApp(routine.targetValue.ifBlank { routine.name }))
+        res.actionLabel to res.assistantNote
+      }
+      RoutineCommandType.SYSTEM_PANEL.name -> {
+        val res = commandExecutor.execute(DeviceAction.OpenSystemPanel(SystemPanelType.WIFI))
+        res.actionLabel to res.assistantNote
+      }
+      RoutineCommandType.WEB_SEARCH.name -> {
+        val res = commandExecutor.execute(DeviceAction.WebSearch(routine.targetValue.ifBlank { routine.name }))
+        res.actionLabel to res.assistantNote
+      }
+      RoutineCommandType.MORNING_ROUTINE.name -> {
+        val bat = commandExecutor.readBatteryStatus()
+        "Morning Routine · ${bat.percent}% Battery" to
+          "Running ${routine.name}. Device battery is ${bat.percent}%. Summarize a clear morning brief for ${preferences.value.userName}."
+      }
+      RoutineCommandType.DRIVING_MODE.name -> {
+        "Driving Mode Active" to
+          "Driving Mode activated. Keep responses ultra-brief and voice-friendly."
+      }
+      else -> {
+        "Routine: ${routine.name}" to
+          "Executed routine '${routine.name}': ${routine.stepsSummary}. Prompt context: ${routine.targetValue}"
+      }
+    }
+  }
+
+  fun runRoutine(routine: VoiceRoutine) {
+    val prompt = routine.targetValue.ifBlank { routine.triggerPhrase }
+    submitCommandOrChat(prompt)
+  }
+
+  fun analyzeVisualImage(bitmap: Bitmap, question: String) {
+    if (_scanLoading.value) return
+    viewModelScope.launch {
+      _scanLoading.value = true
+      _scanError.value = null
+      _scanStreamingText.value = ""
+      val prefs = preferences.value
+      try {
+        geminiService
+          .streamVisualScan(
+            bitmap = bitmap,
+            question = question,
+            userName = prefs.userName,
+            assistantName = prefs.assistantName,
+            userApiKey = prefs.userApiKey,
+          )
+          .collect { accumulated ->
+            _scanStreamingText.value = accumulated
+          }
+      } catch (e: TimeoutCancellationException) {
+        Log.e(TAG, "Visual scan timed out", e)
+        _scanError.value = "Visual analysis timed out after 60 seconds."
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Visual scan failed", e)
+        _scanError.value = e.localizedMessage ?: "Failed to analyze image."
+      } finally {
+        _scanLoading.value = false
+      }
+    }
+  }
+
+  fun runWorkspaceGeneration(prompt: String) {
+    if (_workspaceLoading.value || prompt.isBlank()) return
+    val prefs = preferences.value
+    viewModelScope.launch {
+      _workspaceLoading.value = true
+      _workspaceError.value = null
+      _workspaceOutput.value = ""
+      try {
+        geminiService.streamWorkspacePrompt(prompt, userApiKey = prefs.userApiKey).collect { accumulated ->
+          _workspaceOutput.value = accumulated
+        }
+      } catch (e: TimeoutCancellationException) {
+        Log.e(TAG, "Workspace generation timed out", e)
+        _workspaceError.value = "Generation timed out after 60 seconds."
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "Workspace generation failed", e)
+        _workspaceError.value = e.localizedMessage ?: "Workspace generation failed."
+      } finally {
+        _workspaceLoading.value = false
+      }
+    }
+  }
+
+  fun clearWorkspaceOutput() {
+    _workspaceOutput.value = ""
+    _workspaceError.value = null
+  }
+
+  fun addMemory(tab: MemoryTab, category: String, title: String, content: String) {
+    viewModelScope.launch {
+      repository.addMemory(tab = tab, category = category, title = title, content = content)
+    }
+  }
+
+  fun toggleMemoryPinned(item: MemoryItem) {
+    viewModelScope.launch { repository.toggleMemoryPinned(item) }
+  }
+
+  fun toggleTaskCompleted(item: MemoryItem) {
+    viewModelScope.launch { repository.toggleTaskCompleted(item) }
+  }
+
+  fun deleteMemory(id: String) {
+    viewModelScope.launch { repository.deleteMemory(id) }
+  }
+
+  fun clearAllMemories() {
+    viewModelScope.launch { repository.clearMemories() }
+  }
+
+  fun clearChatHistory() {
+    viewModelScope.launch { repository.clearChatHistory() }
+  }
+
+  fun addRoutine(
+    name: String,
+    triggerPhrase: String,
+    stepsSummary: String,
+    commandType: RoutineCommandType,
+    targetValue: String,
+  ) {
+    viewModelScope.launch {
+      repository.addRoutine(name, triggerPhrase, stepsSummary, commandType, targetValue)
+    }
+  }
+
+  fun toggleRoutineEnabled(routine: VoiceRoutine) {
+    viewModelScope.launch { repository.toggleRoutineEnabled(routine) }
+  }
+
+  fun deleteRoutine(routineId: String) {
+    viewModelScope.launch { repository.deleteRoutine(routineId) }
+  }
+
+  fun updateIdentity(userName: String, assistantName: String) {
+    viewModelScope.launch { prefsRepository.updateIdentity(userName, assistantName) }
+  }
+
+  fun verifyAndSaveUserApiKey(apiKey: String, onResult: (Boolean, String?) -> Unit) {
+    val clean = apiKey.trim()
+    if (clean.isEmpty()) {
+      viewModelScope.launch {
+        prefsRepository.updateUserApiKey("")
+        onResult(true, "Switched to built-in Gemini AI.")
+      }
+      return
+    }
+    viewModelScope.launch {
+      val result = geminiService.verifyUserApiKey(clean)
+      if (result.isSuccess) {
+        prefsRepository.updateUserApiKey(clean)
+        onResult(true, "Google AI Studio API key verified & saved.")
+      } else {
+        onResult(false, result.exceptionOrNull()?.localizedMessage ?: "API key check failed.")
+      }
+    }
+  }
+
+  fun updateMood(mood: AssistantMood) {
+    viewModelScope.launch { prefsRepository.updateMood(mood) }
+  }
+
+  fun updateVoiceLanguage(language: VoiceLanguage) {
+    viewModelScope.launch { prefsRepository.updateVoiceLanguage(language) }
+  }
+
+  fun updateTtsSettings(muted: Boolean, speed: Float, pitch: Float, style: TtsVoiceStyle) {
+    viewModelScope.launch { prefsRepository.updateTtsSettings(muted, speed, pitch, style) }
+  }
+
+  fun toggleTtsMuted() {
+    viewModelScope.launch {
+      val next = !preferences.value.ttsMuted
+      prefsRepository.setTtsMuted(next)
+      if (next) {
+        handsFreeSessionActive = false
+        voiceController.stopSpeaking()
+      }
+    }
+  }
+
+  fun setHandsFreeAutoListen(enabled: Boolean) {
+    viewModelScope.launch {
+      prefsRepository.setHandsFreeAutoListen(enabled)
+      if (!enabled) handsFreeSessionActive = false
+    }
+  }
+
+  fun setBackgroundServiceEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      prefsRepository.setBackgroundServiceEnabled(enabled)
+      val overlay = enabled && preferences.value.floatingOverlayEnabled && _permissions.value.overlayGranted
+      AssistantForegroundService.syncService(appContext, enabled = enabled, showOverlay = overlay)
+    }
+  }
+
+  fun setFloatingOverlayEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      prefsRepository.setFloatingOverlayEnabled(enabled)
+      val bgEnabled = preferences.value.backgroundServiceEnabled || enabled
+      if (enabled && !preferences.value.backgroundServiceEnabled) {
+        prefsRepository.setBackgroundServiceEnabled(true)
+      }
+      AssistantForegroundService.syncService(
+        context = appContext,
+        enabled = bgEnabled,
+        showOverlay = enabled && _permissions.value.overlayGranted,
+      )
+    }
+  }
+
+  fun setWakePhraseEnabled(enabled: Boolean) {
+    viewModelScope.launch { prefsRepository.setWakePhraseEnabled(enabled) }
+  }
+
+  fun activateLicenseKey(rawKey: String, onResult: (Boolean, String) -> Unit) {
+    val uid = preferences.value.deviceUid.ifBlank { LicenseManager.computeDeviceUid(appContext) }
+    when (val res = LicenseManager.verifyAndActivateKey(rawKey, uid)) {
+      is LicenseVerificationResult.Valid -> {
+        viewModelScope.launch {
+          prefsRepository.saveActivatedLicense(res.normalizedKey, res.durationLabel, res.expiresAtMs)
+          onResult(true, "Activated ${res.durationLabel} license for $uid!")
+        }
+      }
+      is LicenseVerificationResult.Invalid -> {
+        onResult(false, res.reason)
+      }
+    }
+  }
+
+  fun checkAndDownloadUpdates(manifestUrl: String, onResult: (Boolean, String) -> Unit) {
+    viewModelScope.launch {
+      val outcome = FeatureUpdateManager.downloadFeaturePack(manifestUrl)
+      if (outcome.isSuccess) {
+        val pack = outcome.getOrThrow()
+        val existingTriggers = routines.value.map { it.triggerPhrase.lowercase() }.toSet()
+        var addedCount = 0
+        pack.newRoutines.forEach { routine ->
+          if (routine.triggerPhrase.lowercase() !in existingTriggers) {
+            repository.addRoutine(
+              name = routine.name,
+              triggerPhrase = routine.triggerPhrase,
+              stepsSummary = routine.stepsSummary,
+              commandType = routine.commandType,
+              targetValue = routine.targetValue,
+            )
+            addedCount++
+          }
+        }
+        prefsRepository.updateFeaturePack(manifestUrl, pack.version, pack.releaseNotes)
+        val suffix = if (addedCount > 0) " ($addedCount new voice routines added)" else ""
+        _statusBanner.value = "Feature Pack v${pack.version} updated$suffix"
+        onResult(true, "Feature Pack v${pack.version} installed$suffix. ${pack.releaseNotes}")
+      } else {
+        onResult(false, outcome.exceptionOrNull()?.localizedMessage ?: "Failed to fetch feature updates.")
+      }
+    }
+  }
+
+  fun completeOnboarding(startGreeting: Boolean = true) {
+    viewModelScope.launch {
+      prefsRepository.setOnboardingCompleted(true)
+      if (startGreeting) {
+        triggerAutoStartGreeting()
+      }
+    }
+  }
+
+  fun reopenOnboarding() {
+    viewModelScope.launch { prefsRepository.setOnboardingCompleted(false) }
+  }
+
+  override fun onCleared() {
+    voiceController.release()
+    super.onCleared()
+  }
+
+  class Factory(private val application: Application) : ViewModelProvider.Factory {
+    @Suppress("UNCHECKED_CAST")
+    override fun <T : ViewModel> create(modelClass: Class<T>): T {
+      return AssistantViewModel(application) as T
+    }
+  }
+}

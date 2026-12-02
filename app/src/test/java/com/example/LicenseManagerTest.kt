@@ -1,0 +1,29 @@
+package com.example.domain
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LicenseManagerTest {
+  @Test
+  fun `verifies admin passcode case and whitespace insensitively`() {
+    assertTrue(LicenseManager.verifyAdminPassword("AneesMalik1172"))
+    assertTrue(LicenseManager.verifyAdminPassword(" anees malik 1172 "))
+    assertTrue(LicenseManager.verifyAdminPassword("AneesMalik11721172"))
+    assertFalse(LicenseManager.verifyAdminPassword("wrongpass"))
+    assertFalse(LicenseManager.verifyAdminPassword(""))
+  }
+
+  @Test
+  fun `generated key only activates on matching device uid`() {
+    val uidA = "DEV-12AB-34CD-56EF"
+    val uidB = "DEV-9999-8888-7777"
+    val key = LicenseManager.generateDeviceBoundKey(uidA, LicenseDuration.PERMANENT)
+
+    val validRes = LicenseManager.verifyAndActivateKey(key, uidA, nowMs = 1_000L)
+    assertTrue(validRes is LicenseVerificationResult.Valid)
+
+    val invalidRes = LicenseManager.verifyAndActivateKey(key, uidB, nowMs = 1_000L)
+    assertTrue(invalidRes is LicenseVerificationResult.Invalid)
+  }
+}

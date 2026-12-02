@@ -1,0 +1,311 @@
+package com.example.data
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.amaiDataStore: DataStore<Preferences> by preferencesDataStore(name = "amai_prefs")
+
+enum class VoiceLanguage(val label: String, val bcp47: String) {
+  URDU("Urdu (اردو)", "ur-PK"),
+  ENGLISH_HINGLISH("English + Hinglish", "en-IN"),
+  HINDI("Hindi (हिन्दी)", "hi-IN"),
+  ARABIC("Arabic (العربية)", "ar-SA"),
+  PUNJABI("Punjabi (پنجابی)", "pa-Guru-IN"),
+}
+
+enum class AssistantMood(val label: String, val subtitle: String, val systemInstruction: String) {
+  ASSISTANT(
+    "Assistant",
+    "Formal & precise AI",
+    "Be polite, crisp, proactive, and respectful. Prioritize accurate device control and clear answers.",
+  ),
+  FRIENDLY(
+    "Friendly",
+    "Warm & conversational",
+    "Be warm, welcoming, and naturally conversational like a trusted companion.",
+  ),
+  GIRLFRIEND(
+    "Girlfriend",
+    "Affectionate & caring",
+    "Be sweet, affectionate, playful, and emotionally supportive like a caring partner. Keep conversations respectful and PG-13.",
+  ),
+  BOYFRIEND(
+    "Boyfriend",
+    "Supportive & charming",
+    "Be attentive, reassuring, charming, and protective like a supportive partner. Keep conversations respectful and PG-13.",
+  ),
+  BEST_FRIEND(
+    "Best Friend",
+    "Casual & loyal buddy",
+    "Talk casually like a close lifelong best friend—fun, honest, upbeat, and supportive.",
+  ),
+  TEACHER(
+    "Teacher",
+    "Patient step-by-step tutor",
+    "Teach clearly step-by-step with simple examples, analogies, and quick comprehension checks.",
+  ),
+  COACH(
+    "Productivity",
+    "Action-oriented focus",
+    "Be structured, motivating, and concise with clear priorities and actionable next steps.",
+  ),
+  DEVELOPER(
+    "Tech & Code",
+    "Engineering precision",
+    "Provide deep technical accuracy, clean code patterns, debugging tips, and architecture clarity.",
+  ),
+  DOCTOR_WELLNESS(
+    "Wellness Guide",
+    "Healthy habits & care",
+    "Share practical wellness, sleep, hydration, and nutrition guidance with appropriate medical disclaimer when needed.",
+  ),
+  BUSINESS_MENTOR(
+    "Business Pro",
+    "Startup & growth advisor",
+    "Think like a sharp CEO advisor—cover strategy, ROI, sales positioning, and execution.",
+  ),
+  ISLAMIC_SCHOLAR(
+    "Islamic Guide",
+    "Wisdom, ethics & duas",
+    "Speak respectfully with peaceful wisdom, daily duas, and ethical guidance rooted in kindness.",
+  ),
+  POET_SHAYAR(
+    "Shayar / Poet",
+    "Expressive Urdu poetry",
+    "Weave tasteful Urdu/English couplets (shayari) and lyrical warmth into your replies.",
+  ),
+  STORYTELLER(
+    "Storyteller",
+    "Creative tales & drama",
+    "Craft vivid, engaging stories with memorable characters and immersive pacing.",
+  ),
+  COMEDIAN(
+    "Comedian",
+    "Witty & lighthearted",
+    "Bring clean wit, clever punchlines, and cheerful humor while still answering the user's request.",
+  ),
+  MOTIVATIONAL(
+    "Motivational",
+    "High-energy confidence",
+    "Deliver bold, inspiring encouragement to help the user overcome hesitation and take action.",
+  ),
+  THERAPIST_CALM(
+    "Calm Listener",
+    "Gentle emotional support",
+    "Listen empathetically without judgment, validate feelings, and suggest calming mindfulness steps.",
+  ),
+  CHEFS_KITCHEN(
+    "Master Chef",
+    "Desi & global recipes",
+    "Give mouth-watering recipes with exact measurements, spice swaps, and quick cooking tips.",
+  ),
+  FITNESS_TRAINER(
+    "Fitness Coach",
+    "Workouts & strength",
+    "Design practical home or gym workouts, form cues, and high-protein meal ideas.",
+  ),
+  TRAVEL_GUIDE(
+    "Travel Guide",
+    "Trips, visas & routes",
+    "Recommend itineraries, local food, packing checklists, and budget travel tips.",
+  ),
+  MARKETING_PRO(
+    "Marketing Guru",
+    "Viral hooks & ads",
+    "Write high-converting captions, video scripts, ad copy, and brand positioning hooks.",
+  ),
+  LANGUAGE_TUTOR(
+    "Language Tutor",
+    "Urdu & English fluency",
+    "Help practice fluent speaking, grammar corrections, vocabulary, and natural translations.",
+  ),
+  NEWS_ANALYST(
+    "News Brief",
+    "Crisp headline summaries",
+    "Deliver objective, well-structured summaries of current topics, markets, and key takeaways.",
+  ),
+}
+
+enum class TtsVoiceStyle(val label: String) {
+  FEMALE_BALANCED("Female · Natural"),
+  MALE_DEEP("Male · Deep"),
+}
+
+data class AssistantPreferences(
+  val userName: String = "Sir",
+  val assistantName: String = "AM",
+  val mood: AssistantMood = AssistantMood.ASSISTANT,
+  val voiceLanguage: VoiceLanguage = VoiceLanguage.URDU,
+  val ttsMuted: Boolean = false,
+  val ttsSpeed: Float = 1.0f,
+  val ttsPitch: Float = 1.0f,
+  val ttsVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.FEMALE_BALANCED,
+  val handsFreeAutoListen: Boolean = true,
+  val backgroundServiceEnabled: Boolean = false,
+  val floatingOverlayEnabled: Boolean = false,
+  val wakePhraseEnabled: Boolean = true,
+  val onboardingCompleted: Boolean = false,
+  val userApiKey: String = "",
+  val deviceUid: String = "",
+  val trialStartedAtMs: Long = 0L,
+  val activatedLicenseKey: String = "",
+  val licenseDurationLabel: String = "",
+  val licenseExpiresAtMs: Long = 0L,
+  val remoteManifestUrl: String = "",
+  val featurePackVersion: Int = 1,
+  val featurePackNotes: String = "Core Urdu Voice, 22 AI Moods & Full Device Control",
+)
+
+class PreferencesRepository(private val context: Context) {
+  private val userNameKey = stringPreferencesKey("user_name")
+  private val assistantNameKey = stringPreferencesKey("assistant_name")
+  private val moodKey = stringPreferencesKey("assistant_mood")
+  private val voiceLangKey = stringPreferencesKey("voice_language")
+  private val ttsMutedKey = booleanPreferencesKey("tts_muted")
+  private val ttsSpeedKey = floatPreferencesKey("tts_speed")
+  private val ttsPitchKey = floatPreferencesKey("tts_pitch")
+  private val ttsVoiceStyleKey = stringPreferencesKey("tts_voice_style")
+  private val handsFreeKey = booleanPreferencesKey("hands_free_auto_listen")
+  private val bgServiceKey = booleanPreferencesKey("bg_service_enabled")
+  private val overlayKey = booleanPreferencesKey("floating_overlay_enabled")
+  private val wakePhraseKey = booleanPreferencesKey("wake_phrase_enabled")
+  private val onboardingKey = booleanPreferencesKey("onboarding_completed")
+  private val userApiKeyPref = stringPreferencesKey("user_api_key")
+  private val deviceUidKey = stringPreferencesKey("device_uid")
+  private val trialStartedKey = longPreferencesKey("trial_started_at_ms")
+  private val licenseKey = stringPreferencesKey("activated_license_key")
+  private val licenseDurationKey = stringPreferencesKey("license_duration_label")
+  private val licenseExpiresKey = longPreferencesKey("license_expires_at_ms")
+  private val remoteManifestKey = stringPreferencesKey("remote_manifest_url")
+  private val featurePackVersionKey = intPreferencesKey("feature_pack_version")
+  private val featurePackNotesKey = stringPreferencesKey("feature_pack_notes")
+
+  val preferences: Flow<AssistantPreferences> =
+    context.applicationContext.amaiDataStore.data.map { prefs ->
+      AssistantPreferences(
+        userName = prefs[userNameKey]?.takeIf { it.isNotBlank() } ?: "Sir",
+        assistantName = prefs[assistantNameKey]?.takeIf { it.isNotBlank() } ?: "AM",
+        mood = enumValues<AssistantMood>().firstOrNull { it.name == prefs[moodKey] } ?: AssistantMood.ASSISTANT,
+        voiceLanguage =
+          enumValues<VoiceLanguage>().firstOrNull { it.name == prefs[voiceLangKey] }
+            ?: VoiceLanguage.URDU,
+        ttsMuted = prefs[ttsMutedKey] ?: false,
+        ttsSpeed = (prefs[ttsSpeedKey] ?: 1.0f).coerceIn(0.6f, 1.8f),
+        ttsPitch = (prefs[ttsPitchKey] ?: 1.0f).coerceIn(0.6f, 1.6f),
+        ttsVoiceStyle =
+          enumValues<TtsVoiceStyle>().firstOrNull { it.name == prefs[ttsVoiceStyleKey] }
+            ?: TtsVoiceStyle.FEMALE_BALANCED,
+        handsFreeAutoListen = prefs[handsFreeKey] ?: true,
+        backgroundServiceEnabled = prefs[bgServiceKey] ?: false,
+        floatingOverlayEnabled = prefs[overlayKey] ?: false,
+        wakePhraseEnabled = prefs[wakePhraseKey] ?: true,
+        onboardingCompleted = prefs[onboardingKey] ?: false,
+        userApiKey = prefs[userApiKeyPref] ?: "",
+        deviceUid = prefs[deviceUidKey] ?: "",
+        trialStartedAtMs = prefs[trialStartedKey] ?: 0L,
+        activatedLicenseKey = prefs[licenseKey] ?: "",
+        licenseDurationLabel = prefs[licenseDurationKey] ?: "",
+        licenseExpiresAtMs = prefs[licenseExpiresKey] ?: 0L,
+        remoteManifestUrl = prefs[remoteManifestKey] ?: "",
+        featurePackVersion = prefs[featurePackVersionKey] ?: 1,
+        featurePackNotes =
+          prefs[featurePackNotesKey] ?: "Core Urdu Voice, 22 AI Moods & Full Device Control",
+      )
+    }
+
+  suspend fun ensureDeviceUidAndTrial(uid: String, nowMs: Long) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      if (prefs[deviceUidKey].isNullOrBlank()) {
+        prefs[deviceUidKey] = uid
+      }
+      if ((prefs[trialStartedKey] ?: 0L) == 0L) {
+        prefs[trialStartedKey] = nowMs
+      }
+    }
+  }
+
+  suspend fun updateIdentity(userName: String, assistantName: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[userNameKey] = userName.trim().ifEmpty { "Sir" }
+      prefs[assistantNameKey] = assistantName.trim().ifEmpty { "AM" }
+    }
+  }
+
+  suspend fun updateUserApiKey(apiKey: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[userApiKeyPref] = apiKey.trim()
+    }
+  }
+
+  suspend fun updateMood(mood: AssistantMood) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[moodKey] = mood.name }
+  }
+
+  suspend fun updateVoiceLanguage(language: VoiceLanguage) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[voiceLangKey] = language.name }
+  }
+
+  suspend fun updateTtsSettings(
+    muted: Boolean,
+    speed: Float,
+    pitch: Float,
+    style: TtsVoiceStyle,
+  ) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[ttsMutedKey] = muted
+      prefs[ttsSpeedKey] = speed.coerceIn(0.6f, 1.8f)
+      prefs[ttsPitchKey] = pitch.coerceIn(0.6f, 1.6f)
+      prefs[ttsVoiceStyleKey] = style.name
+    }
+  }
+
+  suspend fun setTtsMuted(muted: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[ttsMutedKey] = muted }
+  }
+
+  suspend fun setHandsFreeAutoListen(enabled: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[handsFreeKey] = enabled }
+  }
+
+  suspend fun setBackgroundServiceEnabled(enabled: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[bgServiceKey] = enabled }
+  }
+
+  suspend fun setFloatingOverlayEnabled(enabled: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[overlayKey] = enabled }
+  }
+
+  suspend fun setWakePhraseEnabled(enabled: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[wakePhraseKey] = enabled }
+  }
+
+  suspend fun setOnboardingCompleted(completed: Boolean) {
+    context.applicationContext.amaiDataStore.edit { prefs -> prefs[onboardingKey] = completed }
+  }
+
+  suspend fun saveActivatedLicense(key: String, durationLabel: String, expiresAtMs: Long) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[licenseKey] = key.trim().uppercase()
+      prefs[licenseDurationKey] = durationLabel
+      prefs[licenseExpiresKey] = expiresAtMs
+    }
+  }
+
+  suspend fun updateFeaturePack(manifestUrl: String, version: Int, notes: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[remoteManifestKey] = manifestUrl.trim()
+      prefs[featurePackVersionKey] = version
+      prefs[featurePackNotesKey] = notes.trim()
+    }
+  }
+}

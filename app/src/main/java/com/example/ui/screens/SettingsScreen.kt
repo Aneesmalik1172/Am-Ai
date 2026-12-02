@@ -1,0 +1,862 @@
+package com.example.ui.screens
+
+import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.NotificationsActive
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.data.AssistantMood
+import com.example.data.AssistantPreferences
+import com.example.data.PermissionStatusSnapshot
+import com.example.data.TtsVoiceStyle
+import com.example.data.VoiceLanguage
+import com.example.domain.LicenseDuration
+import com.example.domain.LicenseManager
+import com.example.domain.LicenseUiStatus
+import com.example.ui.theme.AmberTrial
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.EmeraldAccent
+import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.NeonPurple
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.ObsidianSurface
+import com.example.ui.theme.ObsidianSurfaceElevated
+import com.example.ui.theme.SkyCyan
+
+@Composable
+fun SettingsScreen(
+  preferences: AssistantPreferences,
+  permissions: PermissionStatusSnapshot,
+  licenseStatus: LicenseUiStatus,
+  onSaveIdentity: (String, String) -> Unit,
+  onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
+  onSelectMood: (AssistantMood) -> Unit,
+  onUpdateVoiceLanguage: (VoiceLanguage) -> Unit,
+  onUpdateTts: (Boolean, Float, Float, TtsVoiceStyle) -> Unit,
+  onTestVoice: (String) -> Unit,
+  onToggleHandsFreeAutoListen: (Boolean) -> Unit,
+  onToggleBackgroundService: (Boolean) -> Unit,
+  onToggleFloatingOverlay: (Boolean) -> Unit,
+  onToggleWakePhrase: (Boolean) -> Unit,
+  onActivateLicense: (String, (Boolean, String) -> Unit) -> Unit,
+  onCheckAndDownloadUpdates: (String, (Boolean, String) -> Unit) -> Unit,
+  onRefreshPermissions: () -> Unit,
+  onReopenSetupWizard: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  var userName by remember(preferences.userName) { mutableStateOf(preferences.userName) }
+  var assistantName by remember(preferences.assistantName) { mutableStateOf(preferences.assistantName) }
+  var speed by remember(preferences.ttsSpeed) { mutableFloatStateOf(preferences.ttsSpeed) }
+  var pitch by remember(preferences.ttsPitch) { mutableFloatStateOf(preferences.ttsPitch) }
+
+  var apiKeyInput by remember(preferences.userApiKey) { mutableStateOf(preferences.userApiKey) }
+  var apiKeyBusy by remember { mutableStateOf(false) }
+  var apiKeyStatus by remember { mutableStateOf<String?>(null) }
+
+  var moodDialogOpen by remember { mutableStateOf(false) }
+
+  var manifestUrlInput by remember(preferences.remoteManifestUrl) { mutableStateOf(preferences.remoteManifestUrl) }
+  var updateBusy by remember { mutableStateOf(false) }
+  var updateStatus by remember { mutableStateOf<String?>(null) }
+
+  var licenseKeyInput by remember { mutableStateOf("") }
+  var licenseFeedback by remember { mutableStateOf<String?>(null) }
+
+  var adminExpanded by remember { mutableStateOf(false) }
+  var adminPassInput by remember { mutableStateOf("") }
+  var adminUnlocked by remember { mutableStateOf(false) }
+  var adminAuthError by remember { mutableStateOf<String?>(null) }
+  var targetUidInput by remember(preferences.deviceUid) { mutableStateOf(preferences.deviceUid) }
+  var selectedDuration by remember { mutableStateOf(LicenseDuration.DAYS_30) }
+  var generatedKey by remember { mutableStateOf("") }
+
+  DisposableEffect(lifecycleOwner) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) onRefreshPermissions()
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+  }
+
+  Column(
+    modifier =
+      modifier
+        .fillMaxSize()
+        .background(ObsidianBg)
+        .verticalScroll(rememberScrollState())
+        .padding(16.dp),
+    verticalArrangement = Arrangement.spacedBy(16.dp),
+  ) {
+    Text(
+      text = "Settings & Permissions",
+      style = MaterialTheme.typography.headlineSmall,
+      color = Color.White,
+      fontWeight = FontWeight.Bold,
+    )
+
+    SettingsSectionCard(title = "BACKGROUND & HANDS-FREE VOICE") {
+      SettingsToggleRow(
+        icon = Icons.Filled.Hearing,
+        title = "Continuous Hands-Free Loop",
+        subtitle = "Automatically listen after AI finishes speaking (say \"Chup ho jao\" to pause)",
+        checked = preferences.handsFreeAutoListen,
+        onCheckedChange = onToggleHandsFreeAutoListen,
+        testTag = "settings_handsfree_switch",
+      )
+      SettingsToggleRow(
+        icon = Icons.Filled.NotificationsActive,
+        title = "Background Voice Service",
+        subtitle = "Keep AM AI active in the foreground notification tray",
+        checked = preferences.backgroundServiceEnabled,
+        onCheckedChange = onToggleBackgroundService,
+        testTag = "settings_bg_service_switch",
+      )
+      SettingsToggleRow(
+        icon = Icons.Filled.Layers,
+        title = "Floating Overlay Bubble",
+        subtitle =
+          if (permissions.overlayGranted) "Show movable orb over other apps"
+          else "Tap to grant Display over other apps first",
+        checked = preferences.floatingOverlayEnabled && permissions.overlayGranted,
+        onCheckedChange = { enable ->
+          if (enable && !permissions.overlayGranted) {
+            context.startActivity(
+              Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")),
+            )
+          } else {
+            onToggleFloatingOverlay(enable)
+          }
+        },
+        testTag = "settings_overlay_switch",
+      )
+      SettingsToggleRow(
+        icon = Icons.Filled.Mic,
+        title = "Quick Voice Trigger (\"Hey ${preferences.assistantName}\")",
+        subtitle = "Enable quick-launch mic activation from tile and orb",
+        checked = preferences.wakePhraseEnabled,
+        onCheckedChange = onToggleWakePhrase,
+        testTag = "settings_wake_switch",
+      )
+    }
+
+    SettingsSectionCard(title = "AI PERSONA (22+ MOODS) & LANGUAGE") {
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = ObsidianBg,
+        border = BorderStroke(1.dp, NeonPurple.copy(alpha = 0.5f)),
+        modifier = Modifier.fillMaxWidth().clickable { moodDialogOpen = true }.testTag("settings_mood_selector"),
+      ) {
+        Row(
+          modifier = Modifier.padding(14.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Filled.FavoriteBorder, contentDescription = null, tint = NeonPurple, modifier = Modifier.size(20.dp))
+            Spacer(modifier = Modifier.width(10.dp))
+            Column {
+              Text("Active Mood: ${preferences.mood.label}", color = Color.White, style = MaterialTheme.typography.titleSmall)
+              Text(preferences.mood.subtitle, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+          }
+          Text("Change", color = SkyCyan, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        }
+      }
+
+      Text("Recognition & Reply Language", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      VoiceLanguage.entries.forEach { lang ->
+        val selected = preferences.voiceLanguage == lang
+        Surface(
+          shape = RoundedCornerShape(12.dp),
+          color = if (selected) ObsidianSurfaceElevated else ObsidianBg,
+          border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
+          modifier = Modifier.fillMaxWidth().clickable { onUpdateVoiceLanguage(lang) },
+        ) {
+          Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = if (selected) NeonCyan else Color.Gray, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(lang.label, color = Color.White, style = MaterialTheme.typography.bodyMedium)
+          }
+        }
+      }
+    }
+
+    SettingsSectionCard(title = "GOOGLE AI STUDIO API KEY") {
+      Text(
+        text =
+          if (preferences.userApiKey.isNotBlank()) "Using your personal Google AI Studio API key."
+          else "Currently using built-in Gemini AI. Add your own key for personal quota.",
+        style = MaterialTheme.typography.bodySmall,
+        color = if (preferences.userApiKey.isNotBlank()) EmeraldAccent else SkyCyan,
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+          value = apiKeyInput,
+          onValueChange = {
+            apiKeyInput = it
+            apiKeyStatus = null
+          },
+          placeholder = { Text("Paste Google AI Studio key") },
+          singleLine = true,
+          visualTransformation = PasswordVisualTransformation(),
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.weight(1f),
+        )
+        OutlinedButton(
+          onClick = {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+            if (pasted.isNotEmpty()) apiKeyInput = pasted
+          },
+          border = BorderStroke(1.dp, ObsidianOutline),
+        ) {
+          Icon(Icons.Filled.ContentPaste, contentDescription = "Paste API key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+        }
+      }
+      if (!apiKeyStatus.isNullOrBlank()) {
+        Text(apiKeyStatus.orEmpty(), style = MaterialTheme.typography.bodySmall, color = SkyCyan)
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+          onClick = {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
+          },
+          border = BorderStroke(1.dp, SkyCyan),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Get Key", color = SkyCyan)
+        }
+        Button(
+          enabled = !apiKeyBusy,
+          onClick = {
+            apiKeyBusy = true
+            apiKeyStatus = "Verifying…"
+            onVerifyAndSaveApiKey(apiKeyInput) { _, msg ->
+              apiKeyBusy = false
+              apiKeyStatus = msg
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+          modifier = Modifier.weight(1f),
+        ) {
+          if (apiKeyBusy) {
+            CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+          } else {
+            Text(if (apiKeyInput.isBlank()) "Use Built-in" else "Save Key")
+          }
+        }
+      }
+    }
+
+    SettingsSectionCard(title = "IN-APP FEATURE UPDATES (NO REINSTALL)") {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+        Text(
+          text = "Feature Pack v${preferences.featurePackVersion}",
+          style = MaterialTheme.typography.titleSmall,
+          color = EmeraldAccent,
+          fontWeight = FontWeight.Bold,
+        )
+        Text("JSON Live Sync", style = MaterialTheme.typography.labelSmall, color = SkyCyan)
+      }
+      Text(
+        text = preferences.featurePackNotes,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      OutlinedTextField(
+        value = manifestUrlInput,
+        onValueChange = { manifestUrlInput = it },
+        label = { Text("Feature Manifest HTTPS URL (optional)") },
+        placeholder = { Text("Leave blank for built-in pack") },
+        singleLine = true,
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = NeonCyan,
+            unfocusedBorderColor = ObsidianOutline,
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+          ),
+        modifier = Modifier.fillMaxWidth(),
+      )
+      if (!updateStatus.isNullOrBlank()) {
+        Text(updateStatus.orEmpty(), style = MaterialTheme.typography.bodySmall, color = NeonCyan)
+      }
+      Button(
+        enabled = !updateBusy,
+        onClick = {
+          updateBusy = true
+          updateStatus = "Checking for feature updates…"
+          onCheckAndDownloadUpdates(manifestUrlInput) { _, msg ->
+            updateBusy = false
+            updateStatus = msg
+          }
+        },
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        modifier = Modifier.fillMaxWidth().testTag("settings_check_updates_button"),
+      ) {
+        Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(if (updateBusy) "Downloading…" else "Check & Download Updates")
+      }
+    }
+
+    SettingsSectionCard(title = "VOICE & SPEECH (TTS / STT)") {
+      SettingsToggleRow(
+        icon = Icons.Filled.VolumeUp,
+        title = "Voice Replies Spoken Aloud",
+        subtitle = if (preferences.ttsMuted) "Muted (text-only mode)" else "Natural TTS active",
+        checked = !preferences.ttsMuted,
+        onCheckedChange = { speak ->
+          onUpdateTts(!speak, speed, pitch, preferences.ttsVoiceStyle)
+        },
+        testTag = "settings_tts_switch",
+      )
+
+      Text("Voice Style", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        TtsVoiceStyle.entries.forEach { style ->
+          val selected = preferences.ttsVoiceStyle == style
+          Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = if (selected) ObsidianSurfaceElevated else ObsidianBg,
+            border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
+            modifier =
+              Modifier
+                .weight(1f)
+                .clickable { onUpdateTts(preferences.ttsMuted, speed, pitch, style) },
+          ) {
+            Text(
+              text = style.label,
+              style = MaterialTheme.typography.labelMedium,
+              color = Color.White,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
+        }
+      }
+
+      Text("Speech Speed (${"%.2fx".format(speed)})", style = MaterialTheme.typography.labelMedium, color = SkyCyan)
+      Slider(
+        value = speed,
+        onValueChange = { speed = it },
+        onValueChangeFinished = { onUpdateTts(preferences.ttsMuted, speed, pitch, preferences.ttsVoiceStyle) },
+        valueRange = 0.6f..1.6f,
+        colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = ElectricBlue),
+      )
+
+      Text("Voice Pitch (${"%.2fx".format(pitch)})", style = MaterialTheme.typography.labelMedium, color = SkyCyan)
+      Slider(
+        value = pitch,
+        onValueChange = { pitch = it },
+        onValueChangeFinished = { onUpdateTts(preferences.ttsMuted, speed, pitch, preferences.ttsVoiceStyle) },
+        valueRange = 0.7f..1.4f,
+        colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = ElectricBlue),
+      )
+
+      OutlinedButton(
+        onClick = {
+          onTestVoice(
+            if (preferences.voiceLanguage == VoiceLanguage.URDU) {
+              "السلام علیکم ${preferences.userName}! میں ${preferences.assistantName} ہوں، آپ کی مدد کے لیے تیار ہوں۔"
+            } else {
+              "Hello ${preferences.userName}, ${preferences.assistantName} is ready to help."
+            },
+          )
+        },
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, SkyCyan),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text("Preview Assistant Voice", color = SkyCyan)
+      }
+    }
+
+    SettingsSectionCard(title = "DEVICE LICENSE & ADMIN KEY GENERATOR") {
+      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text("This Device UID", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          Text(
+            text = preferences.deviceUid.ifBlank { "Generating…" },
+            style = MaterialTheme.typography.titleSmall,
+            color = SkyCyan,
+            fontWeight = FontWeight.Bold,
+          )
+        }
+        OutlinedButton(
+          onClick = {
+            copyToClipboard(context, "AM AI Device UID", preferences.deviceUid)
+            licenseFeedback = "Copied Device UID to clipboard."
+          },
+          border = BorderStroke(1.dp, ObsidianOutline),
+        ) {
+          Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Device UID", tint = SkyCyan, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("Copy UID", color = Color.White)
+        }
+      }
+
+      Text(
+        text = licenseStatus.bannerText,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (licenseStatus.isLicensedActive) EmeraldAccent else AmberTrial,
+        fontWeight = FontWeight.SemiBold,
+      )
+
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+          value = licenseKeyInput,
+          onValueChange = { licenseKeyInput = it },
+          placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
+          singleLine = true,
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedBorderColor = NeonCyan,
+              unfocusedBorderColor = ObsidianOutline,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.weight(1f),
+        )
+        Button(
+          onClick = {
+            onActivateLicense(licenseKeyInput) { ok, msg ->
+              licenseFeedback = msg
+              if (ok) licenseKeyInput = ""
+            }
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        ) {
+          Icon(Icons.Filled.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(4.dp))
+          Text("Activate")
+        }
+      }
+      if (!licenseFeedback.isNullOrBlank()) {
+        Text(licenseFeedback.orEmpty(), style = MaterialTheme.typography.bodySmall, color = SkyCyan)
+      }
+
+      OutlinedButton(
+        onClick = { adminExpanded = !adminExpanded },
+        border = BorderStroke(1.dp, NeonPurple.copy(alpha = 0.6f)),
+        modifier = Modifier.fillMaxWidth().testTag("settings_admin_toggle_button"),
+      ) {
+        Icon(Icons.Filled.Lock, contentDescription = null, tint = NeonPurple, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(if (adminExpanded) "Hide Admin Key Generator" else "Admin Key Generator", color = Color.White)
+      }
+
+      if (adminExpanded) {
+        if (!adminUnlocked) {
+          OutlinedTextField(
+            value = adminPassInput,
+            onValueChange = {
+              adminPassInput = it
+              adminAuthError = null
+            },
+            label = { Text("Enter Admin Passcode") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonPurple,
+                unfocusedBorderColor = ObsidianOutline,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+              ),
+            modifier = Modifier.fillMaxWidth().testTag("admin_passcode_input"),
+          )
+          if (!adminAuthError.isNullOrBlank()) {
+            Text(adminAuthError.orEmpty(), style = MaterialTheme.typography.bodySmall, color = CrimsonAlert)
+          }
+          Button(
+            onClick = {
+              if (LicenseManager.verifyAdminPassword(adminPassInput)) {
+                adminUnlocked = true
+                adminAuthError = null
+                adminPassInput = ""
+              } else {
+                adminAuthError = "Incorrect admin passcode."
+              }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
+            modifier = Modifier.fillMaxWidth().testTag("admin_unlock_button"),
+          ) {
+            Text("Unlock Generator")
+          }
+        } else {
+          OutlinedTextField(
+            value = targetUidInput,
+            onValueChange = { targetUidInput = it },
+            label = { Text("Target User Device UID") },
+            singleLine = true,
+            colors =
+              OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = NeonCyan,
+                unfocusedBorderColor = ObsidianOutline,
+                focusedTextColor = Color.White,
+                unfocusedTextColor = Color.White,
+              ),
+            modifier = Modifier.fillMaxWidth(),
+          )
+          Text("License Duration", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+          Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            LicenseDuration.entries.forEach { dur ->
+              val selected = dur == selectedDuration
+              Surface(
+                shape = RoundedCornerShape(50),
+                color = if (selected) ElectricBlue else ObsidianBg,
+                border = BorderStroke(1.dp, if (selected) NeonCyan else ObsidianOutline),
+                modifier = Modifier.clickable { selectedDuration = dur },
+              ) {
+                Text(
+                  text = dur.label,
+                  style = MaterialTheme.typography.labelMedium,
+                  color = Color.White,
+                  modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+              }
+            }
+          }
+          Button(
+            onClick = {
+              generatedKey = LicenseManager.generateDeviceBoundKey(targetUidInput, selectedDuration)
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Icon(Icons.Filled.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Generate Device-Bound Key")
+          }
+          if (generatedKey.isNotBlank()) {
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = ObsidianBg,
+              border = BorderStroke(1.dp, EmeraldAccent.copy(alpha = 0.6f)),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(generatedKey, color = EmeraldAccent, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  OutlinedButton(
+                    onClick = { copyToClipboard(context, "AM AI License Key", generatedKey) },
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Copy", color = Color.White)
+                  }
+                  OutlinedButton(
+                    onClick = {
+                      val share =
+                        Intent(Intent.ACTION_SEND).apply {
+                          type = "text/plain"
+                          putExtra(
+                            Intent.EXTRA_TEXT,
+                            "AM AI Activation Key (${selectedDuration.label}) for $targetUidInput:\n$generatedKey",
+                          )
+                        }
+                      context.startActivity(Intent.createChooser(share, "Share Activation Key"))
+                    },
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Icon(Icons.Filled.Share, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Share", color = Color.White)
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    SettingsSectionCard(title = "IDENTITY") {
+      OutlinedTextField(
+        value = userName,
+        onValueChange = { userName = it },
+        label = { Text("Your Name") },
+        singleLine = true,
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = NeonCyan,
+            unfocusedBorderColor = ObsidianOutline,
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+          ),
+        modifier = Modifier.fillMaxWidth(),
+      )
+      OutlinedTextField(
+        value = assistantName,
+        onValueChange = { assistantName = it },
+        label = { Text("Assistant Name") },
+        singleLine = true,
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = NeonCyan,
+            unfocusedBorderColor = ObsidianOutline,
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+          ),
+        modifier = Modifier.fillMaxWidth(),
+      )
+      Button(
+        onClick = { onSaveIdentity(userName, assistantName) },
+        shape = RoundedCornerShape(16.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text("Save Identity")
+      }
+    }
+
+    SettingsSectionCard(title = "SPECIAL SYSTEM ACCESS & PERMISSIONS") {
+      PermissionActionLine("Accessibility Service (Tap, Type & Read Screen)", permissions.accessibilityEnabled) {
+        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+      }
+      PermissionActionLine("Notification Access (WhatsApp & Alerts)", permissions.notificationAccessEnabled) {
+        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+      }
+      PermissionActionLine("Display Over Other Apps (Floating Orb)", permissions.overlayGranted) {
+        context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
+      }
+      PermissionActionLine("Modify System Settings (Brightness)", permissions.writeSettingsGranted) {
+        context.startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}")))
+      }
+      PermissionActionLine("Do Not Disturb Access", permissions.dndAccessGranted) {
+        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+      }
+      PermissionActionLine("Battery Unoptimized", permissions.batteryOptimizationIgnored) {
+        context.startActivity(
+          Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")),
+        )
+      }
+      PermissionBadgeLine("Microphone (Voice STT)", permissions.microphoneGranted)
+      PermissionBadgeLine("Phone Calls (Direct Calling)", permissions.phoneCallsGranted)
+      PermissionBadgeLine("SMS (Read & Send)", permissions.smsGranted)
+      PermissionBadgeLine("Contacts & Camera", permissions.contactsGranted && permissions.cameraGranted)
+
+      Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+        OutlinedButton(
+          onClick = onReopenSetupWizard,
+          shape = RoundedCornerShape(16.dp),
+          border = BorderStroke(1.dp, SkyCyan),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Filled.Refresh, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Setup Wizard", color = SkyCyan)
+        }
+        OutlinedButton(
+          onClick = {
+            context.startActivity(
+              Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
+            )
+          },
+          shape = RoundedCornerShape(16.dp),
+          border = BorderStroke(1.dp, ObsidianOutline),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Filled.Security, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("App Info", color = Color.White)
+        }
+      }
+    }
+  }
+
+  if (moodDialogOpen) {
+    MoodPickerDialog(
+      currentMood = preferences.mood,
+      onSelect = { mood ->
+        onSelectMood(mood)
+        moodDialogOpen = false
+      },
+      onDismiss = { moodDialogOpen = false },
+    )
+  }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+  val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+  cm?.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+@Composable
+private fun SettingsSectionCard(
+  title: String,
+  content: @Composable () -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(
+      text = title,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      fontWeight = FontWeight.Bold,
+    )
+    Surface(
+      shape = RoundedCornerShape(18.dp),
+      color = ObsidianSurface,
+      border = BorderStroke(1.dp, ObsidianOutline),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        content()
+      }
+    }
+  }
+}
+
+@Composable
+private fun SettingsToggleRow(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  title: String,
+  subtitle: String,
+  checked: Boolean,
+  onCheckedChange: (Boolean) -> Unit,
+  testTag: String,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Icon(icon, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(22.dp))
+    Spacer(modifier = Modifier.width(12.dp))
+    Column(modifier = Modifier.weight(1f)) {
+      Text(title, style = MaterialTheme.typography.titleSmall, color = Color.White)
+      Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Switch(
+      checked = checked,
+      onCheckedChange = onCheckedChange,
+      colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = ElectricBlue),
+      modifier = Modifier.testTag(testTag),
+    )
+  }
+}
+
+@Composable
+private fun PermissionActionLine(
+  label: String,
+  granted: Boolean,
+  onClick: () -> Unit,
+) {
+  Row(
+    modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).padding(vertical = 4.dp),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(label, style = MaterialTheme.typography.bodySmall, color = Color.White, modifier = Modifier.weight(1f))
+    Spacer(modifier = Modifier.width(8.dp))
+    Text(
+      text = if (granted) "Enabled" else "Tap to Enable",
+      style = MaterialTheme.typography.labelSmall,
+      color = if (granted) EmeraldAccent else AmberTrial,
+      fontWeight = FontWeight.Bold,
+    )
+  }
+}
+
+@Composable
+private fun PermissionBadgeLine(label: String, granted: Boolean) {
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.SpaceBetween,
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Text(label, style = MaterialTheme.typography.bodySmall, color = Color.White)
+    Text(
+      text = if (granted) "Granted" else "Pending",
+      style = MaterialTheme.typography.labelSmall,
+      color = if (granted) EmeraldAccent else SkyCyan,
+      fontWeight = FontWeight.Bold,
+    )
+  }
+}

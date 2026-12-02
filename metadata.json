@@ -1,0 +1,6 @@
+{
+  "name": "AM AI",
+  "description": "Personal AI voice and chat assistant featuring an animated neon orb, bilingual English and Urdu/Hindi speech recognition, Gemini cloud intelligence, device control, background service, floating overlay, and cloud-synced memories.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
