@@ -30,6 +30,8 @@ data class GitHubReleaseInfo(
   val htmlUrl: String,
   val apkDownloadUrl: String,
   val apkAssetName: String,
+  val apkSizeBytes: Long = 0L,
+  val publishedAt: String = "",
 )
 
 data class UpdateCheckResult(
@@ -205,9 +207,11 @@ object FeatureUpdateManager {
     val title = root.optString("name").trim().ifEmpty { tag }
     val notes = root.optString("body").trim()
     val htmlUrl = root.optString("html_url").trim()
+    val publishedAt = root.optString("published_at").trim()
     val assets = root.optJSONArray("assets") ?: JSONArray()
     var apkUrl = ""
     var apkName = ""
+    var apkSize = 0L
     for (i in 0 until assets.length()) {
       val asset = assets.optJSONObject(i) ?: continue
       val name = asset.optString("name").trim()
@@ -215,6 +219,7 @@ object FeatureUpdateManager {
       if (name.endsWith(".apk", ignoreCase = true) && dl.startsWith("https://")) {
         apkName = name
         apkUrl = dl
+        apkSize = asset.optLong("size", 0L).coerceAtLeast(0L)
         break
       }
     }
@@ -225,6 +230,8 @@ object FeatureUpdateManager {
       htmlUrl = htmlUrl,
       apkDownloadUrl = apkUrl,
       apkAssetName = apkName,
+      apkSizeBytes = apkSize,
+      publishedAt = publishedAt,
     )
   }
 

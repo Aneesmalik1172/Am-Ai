@@ -148,6 +148,8 @@ enum class TtsVoiceStyle(val label: String) {
   MALE_DEEP("Male · Deep"),
 }
 
+const val DEFAULT_GITHUB_REPO_SLUG = "Aneesmalik1172/Am-Ai"
+
 data class AssistantPreferences(
   val userName: String = "Sir",
   val assistantName: String = "AM",
@@ -171,7 +173,7 @@ data class AssistantPreferences(
   val remoteManifestUrl: String = "",
   val featurePackVersion: Int = 1,
   val featurePackNotes: String = "Core Urdu Voice, 22 AI Moods & Full Device Control",
-  val githubRepoSlug: String = "",
+  val githubRepoSlug: String = DEFAULT_GITHUB_REPO_SLUG,
   val lastSeenReleaseTag: String = "",
   val dismissedPackVersion: Int = 0,
   val dismissedReleaseTag: String = "",
@@ -239,7 +241,7 @@ class PreferencesRepository(private val context: Context) {
         featurePackVersion = prefs[featurePackVersionKey] ?: 1,
         featurePackNotes =
           prefs[featurePackNotesKey] ?: "Core Urdu Voice, 22 AI Moods & Full Device Control",
-        githubRepoSlug = prefs[githubRepoSlugKey] ?: "",
+        githubRepoSlug = prefs[githubRepoSlugKey] ?: DEFAULT_GITHUB_REPO_SLUG,
         lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
         dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,
         dismissedReleaseTag = prefs[dismissedReleaseTagKey] ?: "",

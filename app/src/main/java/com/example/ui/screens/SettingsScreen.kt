@@ -832,6 +832,19 @@ fun SettingsScreen(
                 color = Color.White,
                 fontWeight = FontWeight.SemiBold,
               )
+              if (appUpdateState.release.apkAssetName.isNotBlank()) {
+                val sizeLabel =
+                  if (appUpdateState.release.apkSizeBytes > 0L) {
+                    " · ${"%.1f".format(appUpdateState.release.apkSizeBytes / (1024f * 1024f))} MB"
+                  } else {
+                    ""
+                  }
+                Text(
+                  text = "${appUpdateState.release.apkAssetName}$sizeLabel",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = EmeraldAccent,
+                )
+              }
               if (appUpdateState.release.notes.isNotBlank()) {
                 Text(
                   text = appUpdateState.release.notes.take(200),
@@ -852,7 +865,7 @@ fun SettingsScreen(
               ) {
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Download New APK (${appUpdateState.release.tagName})", color = NeonCyan)
+                Text("Download in Browser (${appUpdateState.release.tagName})", color = NeonCyan)
               }
             }
           }

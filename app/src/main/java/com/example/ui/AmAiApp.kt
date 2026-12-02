@@ -740,11 +740,21 @@ private fun UpdateAvailablePopupDialog(
           ) {
             Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
               Text(
-                text = "GitHub Build: ${release.title}",
+                text = "GitHub Release: ${release.title}",
                 style = MaterialTheme.typography.titleSmall,
                 color = SkyCyan,
                 fontWeight = FontWeight.Bold,
               )
+              if (release.apkAssetName.isNotBlank()) {
+                val sizeLabel =
+                  if (release.apkSizeBytes > 0L) " · ${"%.1f".format(release.apkSizeBytes / (1024f * 1024f))} MB"
+                  else ""
+                Text(
+                  text = "${release.apkAssetName}$sizeLabel",
+                  style = MaterialTheme.typography.labelMedium,
+                  color = EmeraldAccent,
+                )
+              }
               if (release.notes.isNotBlank()) {
                 Text(
                   text = release.notes.take(260),
@@ -753,7 +763,7 @@ private fun UpdateAvailablePopupDialog(
                 )
               }
               Text(
-                text = "For full APK code updates, open the release in your browser and uninstall the older debug APK if prompted.",
+                text = "Opens the release download in your system browser. APKs signed with the matching release key update in place without uninstalling.",
                 style = MaterialTheme.typography.labelSmall,
                 color = AmberTrial,
               )
@@ -770,7 +780,7 @@ private fun UpdateAvailablePopupDialog(
             colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
             modifier = Modifier.testTag("startup_update_install_button"),
           ) {
-            Text("Update Now")
+            Text("Sync Pack")
           }
         }
         if (release != null && installing == null) {
@@ -779,7 +789,7 @@ private fun UpdateAvailablePopupDialog(
             colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent),
             modifier = Modifier.testTag("startup_update_github_button"),
           ) {
-            Text("Download APK", color = ObsidianBg, fontWeight = FontWeight.Bold)
+            Text("Download in Browser", color = ObsidianBg, fontWeight = FontWeight.Bold)
           }
         }
       }

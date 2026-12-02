@@ -901,7 +901,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       if (state is AppUpdateUiState.ReleaseAvailable && state.release.tagName == tagName) {
         _appUpdateState.value =
           AppUpdateUiState.UpToDate(
-            message = "GitHub Release (${tagName}) opened. Uninstall older debug APK before installing if prompted.",
+            message = "GitHub Release ($tagName) opened in your browser.",
             justInstalled = state.packJustInstalled,
           )
       }

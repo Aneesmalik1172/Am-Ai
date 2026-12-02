@@ -54,13 +54,16 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Create temporary debug keystore
+      - name: Restore or create debug keystore
         shell: bash
         run: |
           set -euo pipefail
           KEYSTORE_PATH="./debug.keystore"
           if [ -f "$KEYSTORE_PATH" ]; then
-            echo "Temporary debug keystore already exists at $KEYSTORE_PATH."
+            echo "Debug keystore already exists at $KEYSTORE_PATH."
+          elif [ -f "./debug.keystore.base64" ]; then
+            base64 -d ./debug.keystore.base64 > "$KEYSTORE_PATH"
+            echo "Restored persistent debug keystore from debug.keystore.base64."
           else
             KEYTOOL_BIN="keytool"
             if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/keytool" ]; then
@@ -79,15 +82,19 @@ jobs:
               -noprompt
           fi
           if [ ! -f "$KEYSTORE_PATH" ] || [ ! -s "$KEYSTORE_PATH" ]; then
-            echo "::error::Temporary debug keystore could not be created at $KEYSTORE_PATH."
+            echo "::error::Debug keystore could not be prepared at $KEYSTORE_PATH."
             exit 1
           fi
-          echo "Temporary debug keystore verified."
+          echo "Debug keystore verified."
 
       - name: Build debug APK
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_VERSION_NAME: 1.0.${{ github.run_number }}
         shell: bash
         run: |
           set -euo pipefail
+          export ANDROID_VERSION_CODE=$((GITHUB_RUN_NUMBER + 1))
           gradle :app:assembleDebug --stacktrace --no-daemon
 
       - name: Verify debug APK

@@ -1,5 +1,6 @@
 package com.example.domain
 
+import com.example.data.DEFAULT_GITHUB_REPO_SLUG
 import com.example.data.FeatureUpdateManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -20,6 +21,10 @@ class FeatureUpdateManagerTest {
     assertEquals(
       "aneesmalik/am-ai",
       FeatureUpdateManager.normalizeGithubRepoSlug("https://github.com/aneesmalik/am-ai/releases"),
+    )
+    assertEquals(
+      DEFAULT_GITHUB_REPO_SLUG,
+      FeatureUpdateManager.normalizeGithubRepoSlug(DEFAULT_GITHUB_REPO_SLUG),
     )
   }
 
