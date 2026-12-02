@@ -185,6 +185,7 @@ data class AssistantPreferences(
   val featurePackNotes: String = "Core Urdu Voice, 22 AI Moods & Full Device Control",
   val githubRepoSlug: String = DEFAULT_GITHUB_REPO_SLUG,
   val lastSeenReleaseTag: String = "",
+  val lastSeenCommitSha: String = "",
   val dismissedPackVersion: Int = 0,
   val dismissedReleaseTag: String = "",
 )
@@ -217,6 +218,7 @@ class PreferencesRepository(private val context: Context) {
   private val featurePackNotesKey = stringPreferencesKey("feature_pack_notes")
   private val githubRepoSlugKey = stringPreferencesKey("github_repo_slug")
   private val lastSeenReleaseTagKey = stringPreferencesKey("last_seen_release_tag")
+  private val lastSeenCommitShaKey = stringPreferencesKey("last_seen_commit_sha")
   private val dismissedPackVersionKey = intPreferencesKey("dismissed_pack_version")
   private val dismissedReleaseTagKey = stringPreferencesKey("dismissed_release_tag")
 
@@ -259,8 +261,9 @@ class PreferencesRepository(private val context: Context) {
         featurePackVersion = prefs[featurePackVersionKey] ?: 1,
         featurePackNotes =
           prefs[featurePackNotesKey] ?: "Core Urdu Voice, 22 AI Moods & Full Device Control",
-        githubRepoSlug = prefs[githubRepoSlugKey] ?: DEFAULT_GITHUB_REPO_SLUG,
+        githubRepoSlug = prefs[githubRepoSlugKey]?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_REPO_SLUG,
         lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
+        lastSeenCommitSha = prefs[lastSeenCommitShaKey] ?: "",
         dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,
         dismissedReleaseTag = prefs[dismissedReleaseTagKey] ?: "",
       )
@@ -380,6 +383,12 @@ class PreferencesRepository(private val context: Context) {
     context.applicationContext.amaiDataStore.edit { prefs ->
       prefs[lastSeenReleaseTagKey] = tag.trim()
       prefs[dismissedReleaseTagKey] = tag.trim()
+    }
+  }
+
+  suspend fun saveSeenCommitSha(sha: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[lastSeenCommitShaKey] = sha.trim()
     }
   }
 

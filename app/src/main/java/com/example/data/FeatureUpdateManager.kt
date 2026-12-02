@@ -34,9 +34,26 @@ data class GitHubReleaseInfo(
   val publishedAt: String = "",
 )
 
+data class GitHubCommitInfo(
+  val sha: String,
+  val shortSha: String,
+  val message: String,
+  val htmlUrl: String,
+  val dateIso: String,
+)
+
+data class GitHubWorkflowBuildInfo(
+  val status: String,
+  val conclusion: String,
+  val htmlUrl: String,
+  val runNumber: Int,
+)
+
 data class UpdateCheckResult(
   val packOutcome: FeatureUpdateOutcome,
   val latestRelease: GitHubReleaseInfo?,
+  val latestCommit: GitHubCommitInfo? = null,
+  val latestBuild: GitHubWorkflowBuildInfo? = null,
 )
 
 /**
@@ -100,10 +117,24 @@ object FeatureUpdateManager {
           } else {
             null
           }
+        val commitInfo =
+          if (normalizedSlug != null) {
+            fetchLatestGithubCommit(normalizedSlug)
+          } else {
+            null
+          }
+        val buildInfo =
+          if (normalizedSlug != null) {
+            fetchLatestWorkflowRun(normalizedSlug)
+          } else {
+            null
+          }
 
         UpdateCheckResult(
           packOutcome = chosenPack,
           latestRelease = releaseInfo,
+          latestCommit = commitInfo,
+          latestBuild = buildInfo,
         )
       }
     }
@@ -171,8 +202,97 @@ object FeatureUpdateManager {
     }.getOrNull()
   }
 
+  fun extractBuildVersionCode(tagName: String): Long? {
+    val match = Regex("""debug-apk-build-(\d+)(?:-\d+)?""", RegexOption.IGNORE_CASE).find(tagName.trim())
+    val runNum = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: return null
+    return runNum + 1L
+  }
+
+  fun formatReleaseDisplayVersion(tagName: String, title: String = ""): String {
+    val buildMatch =
+      Regex("""debug-apk-build-(\d+)(?:-\d+)?""", RegexOption.IGNORE_CASE).find(tagName.trim())
+    if (buildMatch != null) {
+      val runNum = buildMatch.groupValues[1]
+      return "1.0.$runNum"
+    }
+    val cleanedTag = tagName.trim().removePrefix("v").removePrefix("V")
+    if (cleanedTag.isNotBlank()) return cleanedTag
+    return title.trim().removePrefix("v").removePrefix("V").ifBlank { "Latest" }
+  }
+
+  fun parseSemanticVersionTuple(raw: String): List<Int>? {
+    val match = Regex("""(\d+)(?:\.(\d+))?(?:\.(\d+))?""").find(raw.trim()) ?: return null
+    val parts = (1..3).mapNotNull { idx -> match.groupValues.getOrNull(idx)?.toIntOrNull() }
+    return if (parts.isEmpty()) null else parts
+  }
+
+  fun isVersionNewer(candidate: String, current: String): Boolean {
+    val c = parseSemanticVersionTuple(candidate) ?: return false
+    val cur = parseSemanticVersionTuple(current) ?: return false
+    val maxLen = maxOf(c.size, cur.size)
+    for (i in 0 until maxLen) {
+      val cv = c.getOrElse(i) { 0 }
+      val curv = cur.getOrElse(i) { 0 }
+      if (cv != curv) return cv > curv
+    }
+    return false
+  }
+
+  fun buildChangelogBullets(
+    release: GitHubReleaseInfo?,
+    pack: FeatureUpdateOutcome?,
+    hasPackUpdate: Boolean,
+    commit: GitHubCommitInfo?,
+    build: GitHubWorkflowBuildInfo?,
+  ): List<String> {
+    val bullets = mutableListOf<String>()
+    if (release != null && release.notes.isNotBlank()) {
+      release.notes
+        .lineSequence()
+        .map { line ->
+          line
+            .trim()
+            .removePrefix("- ")
+            .removePrefix("* ")
+            .removePrefix("• ")
+            .trimStart('#', ' ')
+            .trim()
+        }
+        .filter { line ->
+          line.length >= 4 &&
+            !line.startsWith("http://", ignoreCase = true) &&
+            !line.startsWith("https://", ignoreCase = true) &&
+            !line.equals("What's Changed", ignoreCase = true) &&
+            !line.startsWith("Full Changelog", ignoreCase = true)
+        }
+        .take(5)
+        .forEach { bullets.add(it) }
+    }
+    if (hasPackUpdate && pack != null && pack.releaseNotes.isNotBlank()) {
+      bullets.add(pack.releaseNotes.trim())
+    }
+    if (bullets.isEmpty() && commit != null && commit.message.isNotBlank()) {
+      bullets.add("${commit.message} (${commit.shortSha})")
+    }
+    if (build != null && (build.status == "in_progress" || build.status == "queued")) {
+      bullets.add("GitHub Actions build #${build.runNumber} is currently ${build.status.replace('_', ' ')}")
+    }
+    if (bullets.isEmpty()) {
+      bullets.add("Latest improvements, voice enhancements, and stability updates from GitHub")
+    }
+    return bullets.distinct().take(6)
+  }
+
   private fun fetchLatestGithubRelease(slug: String): GitHubReleaseInfo? {
-    val apiUrl = "https://api.github.com/repos/$slug/releases/latest"
+    val latest = fetchGithubReleaseFromEndpoint("https://api.github.com/repos/$slug/releases/latest")
+    if (latest != null) return latest
+    val listBody = fetchGithubJsonOrNull("https://api.github.com/repos/$slug/releases?per_page=1") ?: return null
+    val arr = runCatching { JSONArray(listBody) }.getOrNull() ?: return null
+    val first = arr.optJSONObject(0) ?: return null
+    return parseGithubLatestRelease(first.toString())
+  }
+
+  private fun fetchGithubReleaseFromEndpoint(apiUrl: String): GitHubReleaseInfo? {
     val conn =
       (URL(apiUrl).openConnection() as HttpURLConnection).apply {
         requestMethod = "GET"
@@ -180,6 +300,7 @@ object FeatureUpdateManager {
         readTimeout = 12_000
         setRequestProperty("Accept", "application/vnd.github+json")
         setRequestProperty("User-Agent", "AMAI-Android-Updater")
+        setRequestProperty("Cache-Control", "no-cache")
       }
     try {
       val code = conn.responseCode
@@ -198,6 +319,68 @@ object FeatureUpdateManager {
     } finally {
       conn.disconnect()
     }
+  }
+
+  private fun fetchLatestGithubCommit(slug: String): GitHubCommitInfo? {
+    val body =
+      fetchGithubJsonOrNull("https://api.github.com/repos/$slug/commits/main")
+        ?: fetchGithubJsonOrNull("https://api.github.com/repos/$slug/commits/master")
+        ?: return null
+    return parseGithubLatestCommit(body)
+  }
+
+  private fun fetchLatestWorkflowRun(slug: String): GitHubWorkflowBuildInfo? {
+    val body = fetchGithubJsonOrNull("https://api.github.com/repos/$slug/actions/runs?per_page=1") ?: return null
+    val runs = runCatching { JSONObject(body).optJSONArray("workflow_runs") }.getOrNull() ?: return null
+    val first = runs.optJSONObject(0) ?: return null
+    val status = first.optString("status").trim()
+    val conclusion = first.optString("conclusion").trim()
+    val htmlUrl = first.optString("html_url").trim()
+    val runNumber = first.optInt("run_number", 0)
+    if (status.isEmpty() && htmlUrl.isEmpty()) return null
+    return GitHubWorkflowBuildInfo(
+      status = status,
+      conclusion = conclusion,
+      htmlUrl = htmlUrl,
+      runNumber = runNumber,
+    )
+  }
+
+  private fun fetchGithubJsonOrNull(apiUrl: String): String? {
+    return runCatching {
+      val conn =
+        (URL(apiUrl).openConnection() as HttpURLConnection).apply {
+          requestMethod = "GET"
+          connectTimeout = 10_000
+          readTimeout = 10_000
+          setRequestProperty("Accept", "application/vnd.github+json")
+          setRequestProperty("User-Agent", "AMAI-Android-Updater")
+          setRequestProperty("Cache-Control", "no-cache")
+        }
+      try {
+        if (conn.responseCode !in 200..299) return@runCatching null
+        BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
+      } finally {
+        conn.disconnect()
+      }
+    }.getOrNull()
+  }
+
+  fun parseGithubLatestCommit(jsonText: String): GitHubCommitInfo? {
+    val root = runCatching { JSONObject(jsonText) }.getOrNull() ?: return null
+    val sha = root.optString("sha").trim()
+    if (sha.isEmpty()) return null
+    val commitObj = root.optJSONObject("commit")
+    val message = commitObj?.optString("message")?.trim()?.lineSequence()?.firstOrNull().orEmpty()
+    val dateIso = commitObj?.optJSONObject("committer")?.optString("date")?.trim().orEmpty()
+    val htmlUrl = root.optString("html_url").trim()
+    return GitHubCommitInfo(
+      sha = sha,
+      shortSha = sha.take(7),
+      message = message.ifBlank { "Latest GitHub commit" },
+      htmlUrl = htmlUrl,
+      dateIso = dateIso,
+    )
   }
 
   fun parseGithubLatestRelease(jsonText: String): GitHubReleaseInfo? {

@@ -54,7 +54,6 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Storefront
-import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
@@ -68,7 +67,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -187,7 +185,6 @@ fun AmAiApp(
   val workspaceLoading by vm.workspaceLoading.collectAsStateWithLifecycle()
   val workspaceError by vm.workspaceError.collectAsStateWithLifecycle()
   val appUpdateState by vm.appUpdateState.collectAsStateWithLifecycle()
-  val startupUpdatePrompt by vm.startupUpdatePrompt.collectAsStateWithLifecycle()
   val lifecycleOwner = LocalLifecycleOwner.current
 
   val micPermissionLauncher =
@@ -218,7 +215,6 @@ fun AmAiApp(
     if (prefs.onboardingCompleted) {
       delay(260L)
       vm.triggerAutoStartGreetingIfNeeded()
-      vm.checkUpdatesOnLaunch()
     }
   }
 
@@ -603,9 +599,17 @@ fun AmAiApp(
               onToggleFloatingOverlay = vm::setFloatingOverlayEnabled,
               onToggleWakePhrase = vm::setWakePhraseEnabled,
               onActivateLicense = vm::activateLicenseKey,
-              onCheckAndInstallUpdates = vm::checkAndInstallUpdates,
+              onCheckUpdates = vm::checkForUpdates,
+              onStartUpdateInstall = vm::startUpdateSheetInstall,
+              onCompleteReadyInstall = {
+                vm.completeReadyInstall { url ->
+                  if (url.startsWith("https://")) {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                  }
+                }
+              },
+              onDismissUpdateSheet = vm::dismissUpdateSheet,
               onSaveGithubRepo = vm::saveGithubRepoSlug,
-              onMarkReleaseOpened = vm::markReleaseOpened,
               onRefreshPermissions = vm::refreshDeviceStatus,
               onReopenSetupWizard = vm::reopenOnboarding,
             )
@@ -645,167 +649,6 @@ fun AmAiApp(
       onDismiss = { showActivateDialog = false },
     )
   }
-
-  val activePrompt = startupUpdatePrompt
-  if (activePrompt != null) {
-    UpdateAvailablePopupDialog(
-      prompt = activePrompt,
-      appUpdateState = appUpdateState,
-      onInstallPack = vm::installPackFromPopup,
-      onOpenReleaseBrowser = { release ->
-        val targetUrl = release.apkDownloadUrl.ifBlank { release.htmlUrl }
-        if (targetUrl.startsWith("https://")) {
-          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-        }
-        vm.markReleaseOpened(release.tagName)
-      },
-      onDismiss = vm::dismissStartupUpdatePrompt,
-    )
-  }
-}
-
-@Composable
-private fun UpdateAvailablePopupDialog(
-  prompt: StartupUpdatePrompt,
-  appUpdateState: AppUpdateUiState,
-  onInstallPack: () -> Unit,
-  onOpenReleaseBrowser: (com.example.data.GitHubReleaseInfo) -> Unit,
-  onDismiss: () -> Unit,
-) {
-  val installing = appUpdateState as? AppUpdateUiState.Installing
-  val pack = prompt.packUpdate
-  val release = prompt.latestRelease
-
-  AlertDialog(
-    onDismissRequest = { if (installing == null) onDismiss() },
-    containerColor = ObsidianSurface,
-    title = {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.SystemUpdate, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(22.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text("New Update Available", color = Color.White, fontWeight = FontWeight.Bold)
-      }
-    },
-    text = {
-      Column(
-        modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        if (pack != null) {
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = ObsidianBg,
-            border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f)),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(
-                text =
-                  if (prompt.packInstalled) "In-App Pack v${pack.version} Installed (100%)"
-                  else "In-App Feature Pack v${pack.version}",
-                style = MaterialTheme.typography.titleSmall,
-                color = if (prompt.packInstalled) EmeraldAccent else NeonCyan,
-                fontWeight = FontWeight.Bold,
-              )
-              Text(
-                text = pack.releaseNotes,
-                style = MaterialTheme.typography.bodySmall,
-                color = Color.White,
-              )
-            }
-          }
-        }
-
-        if (installing != null) {
-          Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              horizontalArrangement = Arrangement.SpaceBetween,
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text("Updating in app…", style = MaterialTheme.typography.labelLarge, color = NeonCyan)
-              Text("${installing.progress}%", style = MaterialTheme.typography.titleSmall, color = EmeraldAccent, fontWeight = FontWeight.Bold)
-            }
-            LinearProgressIndicator(
-              progress = { installing.progress / 100f },
-              color = NeonCyan,
-              trackColor = ObsidianBg,
-              modifier = Modifier.fillMaxWidth(),
-            )
-          }
-        }
-
-        if (release != null) {
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = ObsidianBg,
-            border = BorderStroke(1.dp, SkyCyan.copy(alpha = 0.45f)),
-            modifier = Modifier.fillMaxWidth(),
-          ) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-              Text(
-                text = "GitHub Release: ${release.title}",
-                style = MaterialTheme.typography.titleSmall,
-                color = SkyCyan,
-                fontWeight = FontWeight.Bold,
-              )
-              if (release.apkAssetName.isNotBlank()) {
-                val sizeLabel =
-                  if (release.apkSizeBytes > 0L) " · ${"%.1f".format(release.apkSizeBytes / (1024f * 1024f))} MB"
-                  else ""
-                Text(
-                  text = "${release.apkAssetName}$sizeLabel",
-                  style = MaterialTheme.typography.labelMedium,
-                  color = EmeraldAccent,
-                )
-              }
-              if (release.notes.isNotBlank()) {
-                Text(
-                  text = release.notes.take(260),
-                  style = MaterialTheme.typography.bodySmall,
-                  color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-              }
-              Text(
-                text = "Opens the release download in your system browser. APKs signed with the matching release key update in place without uninstalling.",
-                style = MaterialTheme.typography.labelSmall,
-                color = AmberTrial,
-              )
-            }
-          }
-        }
-      }
-    },
-    confirmButton = {
-      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (pack != null && !prompt.packInstalled && installing == null) {
-          Button(
-            onClick = onInstallPack,
-            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-            modifier = Modifier.testTag("startup_update_install_button"),
-          ) {
-            Text("Sync Pack")
-          }
-        }
-        if (release != null && installing == null) {
-          Button(
-            onClick = { onOpenReleaseBrowser(release) },
-            colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent),
-            modifier = Modifier.testTag("startup_update_github_button"),
-          ) {
-            Text("Download in Browser", color = ObsidianBg, fontWeight = FontWeight.Bold)
-          }
-        }
-      }
-    },
-    dismissButton = {
-      if (installing == null) {
-        TextButton(onClick = onDismiss) {
-          Text("Later", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-      }
-    },
-  )
 }
 
 @Composable

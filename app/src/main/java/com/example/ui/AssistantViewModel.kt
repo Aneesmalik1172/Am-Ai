@@ -3,10 +3,12 @@ package com.example.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.util.Log
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.AssistantMood
 import com.example.data.AssistantPreferences
 import com.example.data.AssistantRepository
@@ -15,7 +17,9 @@ import com.example.data.ChatMessage
 import com.example.data.FeatureUpdateManager
 import com.example.data.FeatureUpdateOutcome
 import com.example.data.GeminiAssistantService
+import com.example.data.GitHubCommitInfo
 import com.example.data.GitHubReleaseInfo
+import com.example.data.GitHubWorkflowBuildInfo
 import com.example.data.MemoryItem
 import com.example.data.MemoryTab
 import com.example.data.MessageRole
@@ -57,29 +61,43 @@ import kotlinx.coroutines.launch
 
 private const val TAG = "AssistantViewModel"
 
+data class UpdateSheetData(
+  val currentVersionLabel: String,
+  val targetVersionLabel: String,
+  val changelogBullets: List<String>,
+  val sizeLabel: String,
+  val packUpdate: FeatureUpdateOutcome? = null,
+  val hasPackUpdate: Boolean = false,
+  val latestRelease: GitHubReleaseInfo? = null,
+  val latestCommit: GitHubCommitInfo? = null,
+  val latestBuild: GitHubWorkflowBuildInfo? = null,
+  val repoSlug: String = "",
+)
+
 sealed interface AppUpdateUiState {
   data object Idle : AppUpdateUiState
 
   data object Checking : AppUpdateUiState
 
-  data class Installing(val progress: Int) : AppUpdateUiState
+  data class UpdateAvailable(val sheet: UpdateSheetData) : AppUpdateUiState
 
-  data class UpToDate(val message: String, val justInstalled: Boolean) : AppUpdateUiState
+  data class Updating(
+    val sheet: UpdateSheetData,
+    val progress: Int,
+  ) : AppUpdateUiState
 
-  data class ReleaseAvailable(
+  data class ReadyToInstall(
+    val sheet: UpdateSheetData,
+    val hasExternalPackage: Boolean,
+  ) : AppUpdateUiState
+
+  data class UpToDate(
     val message: String,
-    val release: GitHubReleaseInfo,
-    val packJustInstalled: Boolean,
+    val justInstalled: Boolean = false,
   ) : AppUpdateUiState
 
   data class Error(val message: String) : AppUpdateUiState
 }
-
-data class StartupUpdatePrompt(
-  val packUpdate: FeatureUpdateOutcome?,
-  val latestRelease: GitHubReleaseInfo?,
-  val packInstalled: Boolean = false,
-)
 
 class AssistantViewModel(application: Application) : AndroidViewModel(application) {
   private val appContext = application.applicationContext
@@ -180,15 +198,11 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   private val _appUpdateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
   val appUpdateState: StateFlow<AppUpdateUiState> = _appUpdateState.asStateFlow()
 
-  private val _startupUpdatePrompt = MutableStateFlow<StartupUpdatePrompt?>(null)
-  val startupUpdatePrompt: StateFlow<StartupUpdatePrompt?> = _startupUpdatePrompt.asStateFlow()
-
   private val _moveToBackgroundSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
   val moveToBackgroundSignal: SharedFlow<Unit> = _moveToBackgroundSignal.asSharedFlow()
 
   @Volatile private var handsFreeSessionActive = false
   @Volatile private var sessionGreetingPlayed = false
-  @Volatile private var launchUpdateChecked = false
   @Volatile private var consecutiveIdleRetries = 0
 
   init {
@@ -918,72 +932,28 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun checkUpdatesOnLaunch() {
-    if (launchUpdateChecked) return
-    launchUpdateChecked = true
-    viewModelScope.launch {
-      val prefs = prefsRepository.preferences.first()
-      val currentRoutines = repository.observeRoutines().first()
-      val existingTriggers = currentRoutines.map { it.triggerPhrase.lowercase() }.toSet()
-      val result =
-        FeatureUpdateManager.checkForUpdates(
-          manifestUrl = prefs.remoteManifestUrl,
-          githubRepoSlug = prefs.githubRepoSlug,
-        )
-      if (result.isFailure) return@launch
-      val checked = result.getOrThrow()
-      val pack = checked.packOutcome
-      val pendingRoutines =
-        pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
-      val hasPackUpdate =
-        (pack.version > prefs.featurePackVersion || pendingRoutines.isNotEmpty()) &&
-          pack.version > prefs.dismissedPackVersion
-      val release = checked.latestRelease
-      val hasNewRelease =
-        release != null &&
-          release.tagName != prefs.lastSeenReleaseTag &&
-          release.tagName != prefs.dismissedReleaseTag
+  private fun readInstalledVersionCode(): Long {
+    return runCatching {
+      val info = appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+      PackageInfoCompat.getLongVersionCode(info)
+    }.getOrDefault(1L)
+  }
 
-      if (hasPackUpdate || hasNewRelease) {
-        _startupUpdatePrompt.value =
-          StartupUpdatePrompt(
-            packUpdate = if (hasPackUpdate) pack else null,
-            latestRelease = if (hasNewRelease) release else null,
-          )
+  fun dismissUpdateSheet() {
+    val current = _appUpdateState.value
+    val sheet =
+      when (current) {
+        is AppUpdateUiState.UpdateAvailable -> current.sheet
+        is AppUpdateUiState.ReadyToInstall -> current.sheet
+        else -> null
       }
-    }
-  }
-
-  fun dismissStartupUpdatePrompt() {
-    val prompt = _startupUpdatePrompt.value ?: return
-    _startupUpdatePrompt.value = null
-    viewModelScope.launch {
-      prefsRepository.dismissUpdatePrompt(
-        packVersion = prompt.packUpdate?.version ?: 0,
-        releaseTag = prompt.latestRelease?.tagName.orEmpty(),
-      )
-    }
-  }
-
-  fun markReleaseOpened(tagName: String) {
-    if (tagName.isBlank()) return
-    viewModelScope.launch {
-      prefsRepository.saveSeenReleaseTag(tagName)
-      if (_startupUpdatePrompt.value?.latestRelease?.tagName == tagName) {
-        val current = _startupUpdatePrompt.value
-        if (current?.packUpdate == null || current.packInstalled) {
-          _startupUpdatePrompt.value = null
-        } else {
-          _startupUpdatePrompt.value = current.copy(latestRelease = null)
+    if (current is AppUpdateUiState.Updating) return
+    _appUpdateState.value = AppUpdateUiState.Idle
+    if (sheet != null) {
+      viewModelScope.launch {
+        sheet.latestCommit?.sha?.let { sha ->
+          if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
         }
-      }
-      val state = _appUpdateState.value
-      if (state is AppUpdateUiState.ReleaseAvailable && state.release.tagName == tagName) {
-        _appUpdateState.value =
-          AppUpdateUiState.UpToDate(
-            message = "GitHub Release ($tagName) opened in your browser.",
-            justInstalled = state.packJustInstalled,
-          )
       }
     }
   }
@@ -993,7 +963,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     if (trimmed.isEmpty()) {
       viewModelScope.launch {
         prefsRepository.setGithubRepoSlug("")
-        onResult(true, "Disconnected GitHub repo.")
+        onResult(true, "Reset to default GitHub repository.")
       }
       return
     }
@@ -1004,51 +974,18 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
     viewModelScope.launch {
       prefsRepository.setGithubRepoSlug(normalized)
-      onResult(true, "Connected to github.com/$normalized. Checking for updates…")
-      checkAndInstallUpdates()
+      onResult(true, "Connected to github.com/$normalized.")
+      checkForUpdates()
     }
   }
 
-  fun installPackFromPopup() {
-    val prompt = _startupUpdatePrompt.value ?: return
-    val pack = prompt.packUpdate ?: return
+  fun checkForUpdates() {
     val currentState = _appUpdateState.value
-    if (currentState is AppUpdateUiState.Checking || currentState is AppUpdateUiState.Installing) return
-
-    viewModelScope.launch {
-      val addedCount = runAnimatedPackInstall(pack, preferences.value.remoteManifestUrl)
-      val suffix = if (addedCount > 0) " ($addedCount new routines added)" else ""
-      _statusBanner.value = "App updated to v${pack.version}$suffix"
-      if (prompt.latestRelease == null) {
-        _appUpdateState.value =
-          AppUpdateUiState.UpToDate(
-            message = "Update complete (100%). Your app is now up to date (v${pack.version})$suffix.",
-            justInstalled = true,
-          )
-        _startupUpdatePrompt.value = prompt.copy(packInstalled = true)
-        delay(650L)
-        if (_startupUpdatePrompt.value?.latestRelease == null) {
-          _startupUpdatePrompt.value = null
-        }
-      } else {
-        _startupUpdatePrompt.value = prompt.copy(packInstalled = true)
-        _appUpdateState.value =
-          AppUpdateUiState.ReleaseAvailable(
-            message = "In-app pack updated to v${pack.version}$suffix. New GitHub APK release is also ready.",
-            release = prompt.latestRelease,
-            packJustInstalled = true,
-          )
-      }
-    }
-  }
-
-  fun checkAndInstallUpdates() {
-    val currentState = _appUpdateState.value
-    if (currentState is AppUpdateUiState.Checking || currentState is AppUpdateUiState.Installing) return
+    if (currentState is AppUpdateUiState.Checking || currentState is AppUpdateUiState.Updating) return
 
     viewModelScope.launch {
       _appUpdateState.value = AppUpdateUiState.Checking
-      val prefs = preferences.value
+      val prefs = prefsRepository.preferences.first()
       val outcome =
         FeatureUpdateManager.checkForUpdates(
           manifestUrl = prefs.remoteManifestUrl,
@@ -1057,47 +994,91 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       if (outcome.isSuccess) {
         val checked = outcome.getOrThrow()
         val pack = checked.packOutcome
-        val currentVersion = prefs.featurePackVersion
-        val existingTriggers = routines.value.map { it.triggerPhrase.lowercase() }.toSet()
+        val currentPackVersion = prefs.featurePackVersion
+        val existingTriggers = repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
         val pendingRoutines =
           pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
-        val hasPackUpdate = pack.version > currentVersion || pendingRoutines.isNotEmpty()
+        val hasPackUpdate = pack.version > currentPackVersion || pendingRoutines.isNotEmpty()
+
         val release = checked.latestRelease
-        val hasNewRelease = release != null && release.tagName != prefs.lastSeenReleaseTag
+        val installedCode = readInstalledVersionCode()
+        val installedName = BuildConfig.VERSION_NAME
+        val releaseCode = release?.let { FeatureUpdateManager.extractBuildVersionCode(it.tagName) }
+        val releaseDisplayVer =
+          release?.let { FeatureUpdateManager.formatReleaseDisplayVersion(it.tagName, it.title) }
+        val isNewerRelease =
+          if (release == null) {
+            false
+          } else if (releaseCode != null) {
+            releaseCode > installedCode
+          } else if (releaseDisplayVer != null &&
+            FeatureUpdateManager.parseSemanticVersionTuple(releaseDisplayVer) != null
+          ) {
+            FeatureUpdateManager.isVersionNewer(releaseDisplayVer, installedName) ||
+              release.tagName != prefs.lastSeenReleaseTag
+          } else {
+            release.tagName != prefs.lastSeenReleaseTag
+          }
 
-        if (!hasPackUpdate && !hasNewRelease) {
-          delay(350L)
-          _appUpdateState.value =
-            AppUpdateUiState.UpToDate(
-              message = "No new update available yet. Your app is up to date (v$currentVersion).",
-              justInstalled = false,
+        val commit = checked.latestCommit
+        val build = checked.latestBuild
+        val hasPendingBuild =
+          build != null && (build.status == "in_progress" || build.status == "queued")
+        val hasNewCommit =
+          commit != null &&
+            commit.sha != prefs.lastSeenCommitSha &&
+            (release == null || hasPendingBuild)
+
+        if (isNewerRelease || hasPackUpdate || hasNewCommit) {
+          val currentLabel =
+            when {
+              isNewerRelease -> installedName
+              hasPackUpdate -> "Pack v$currentPackVersion"
+              else -> installedName
+            }
+          val targetLabel =
+            when {
+              isNewerRelease -> releaseDisplayVer ?: release!!.tagName
+              hasPackUpdate -> "Pack v${pack.version}"
+              build != null -> "1.0.${build.runNumber}"
+              else -> commit!!.shortSha
+            }
+          val sizeLabel =
+            when {
+              isNewerRelease && (release?.apkSizeBytes ?: 0L) > 0L ->
+                "%.1f MB".format(release!!.apkSizeBytes / (1024f * 1024f))
+              hasPackUpdate -> "Feature Pack v${pack.version}"
+              else -> ""
+            }
+          val bullets =
+            FeatureUpdateManager.buildChangelogBullets(
+              release = if (isNewerRelease) release else null,
+              pack = pack,
+              hasPackUpdate = hasPackUpdate,
+              commit = commit,
+              build = build,
             )
-          return@launch
-        }
-
-        var addedCount = 0
-        if (hasPackUpdate) {
-          addedCount = runAnimatedPackInstall(pack, prefs.remoteManifestUrl)
-        }
-        val suffix = if (addedCount > 0) " ($addedCount new voice routines added)" else ""
-
-        if (hasNewRelease && release != null) {
-          val prefix =
-            if (hasPackUpdate) "In-app pack updated to v${pack.version}$suffix. "
-            else ""
-          _statusBanner.value = "New GitHub build available: ${release.title}"
           _appUpdateState.value =
-            AppUpdateUiState.ReleaseAvailable(
-              message = "${prefix}New GitHub Release (${release.tagName}) is ready to download.",
-              release = release,
-              packJustInstalled = hasPackUpdate,
+            AppUpdateUiState.UpdateAvailable(
+              UpdateSheetData(
+                currentVersionLabel = currentLabel,
+                targetVersionLabel = targetLabel,
+                changelogBullets = bullets,
+                sizeLabel = sizeLabel,
+                packUpdate = pack,
+                hasPackUpdate = hasPackUpdate,
+                latestRelease = if (isNewerRelease) release else null,
+                latestCommit = commit,
+                latestBuild = build,
+                repoSlug = prefs.githubRepoSlug,
+              ),
             )
         } else {
-          _statusBanner.value = "App updated to v${pack.version}$suffix"
+          delay(280L)
           _appUpdateState.value =
             AppUpdateUiState.UpToDate(
-              message = "Update complete (100%). Your app is now up to date (v${pack.version})$suffix.",
-              justInstalled = true,
+              message = "You are on the latest version (v$installedName · Pack v$currentPackVersion).",
+              justInstalled = false,
             )
         }
       } else {
@@ -1109,32 +1090,93 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  private suspend fun runAnimatedPackInstall(
-    pack: FeatureUpdateOutcome,
-    manifestUrl: String,
-  ): Int {
-    val existingTriggers = routines.value.map { it.triggerPhrase.lowercase() }.toSet()
-    val pendingRoutines =
-      pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
-    var addedCount = 0
-    for (percent in 1..100) {
-      _appUpdateState.value = AppUpdateUiState.Installing(percent)
-      if (percent == 70) {
-        pendingRoutines.forEach { routine ->
-          repository.addRoutine(
-            name = routine.name,
-            triggerPhrase = routine.triggerPhrase,
-            stepsSummary = routine.stepsSummary,
-            commandType = routine.commandType,
-            targetValue = routine.targetValue,
-          )
-          addedCount++
+  fun startUpdateSheetInstall() {
+    val current = _appUpdateState.value
+    val sheet = (current as? AppUpdateUiState.UpdateAvailable)?.sheet ?: return
+    viewModelScope.launch {
+      val prefs = prefsRepository.preferences.first()
+      val pack = sheet.packUpdate
+      val existingTriggers = repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
+      val pendingRoutines =
+        if (sheet.hasPackUpdate && pack != null) {
+          pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
+        } else {
+          emptyList()
         }
+
+      var addedCount = 0
+      for (percent in 1..100) {
+        _appUpdateState.value = AppUpdateUiState.Updating(sheet = sheet, progress = percent)
+        if (percent == 70 && sheet.hasPackUpdate && pack != null) {
+          pendingRoutines.forEach { routine ->
+            repository.addRoutine(
+              name = routine.name,
+              triggerPhrase = routine.triggerPhrase,
+              stepsSummary = routine.stepsSummary,
+              commandType = routine.commandType,
+              targetValue = routine.targetValue,
+            )
+            addedCount++
+          }
+          prefsRepository.updateFeaturePack(prefs.remoteManifestUrl, pack.version, pack.releaseNotes)
+        }
+        delay(16L)
       }
-      delay(16L)
+
+      sheet.latestCommit?.sha?.let { sha ->
+        if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
+      }
+
+      val externalUrl = resolveExternalUpdateUrl(sheet)
+      val hasExternalPackage = externalUrl != null && (sheet.latestRelease != null || !sheet.hasPackUpdate)
+      if (sheet.hasPackUpdate && pack != null) {
+        val suffix = if (addedCount > 0) " ($addedCount new routines)" else ""
+        _statusBanner.value = "Updated to Pack v${pack.version}$suffix"
+      }
+      _appUpdateState.value =
+        AppUpdateUiState.ReadyToInstall(
+          sheet = sheet,
+          hasExternalPackage = hasExternalPackage,
+        )
     }
-    prefsRepository.updateFeaturePack(manifestUrl, pack.version, pack.releaseNotes)
-    return addedCount
+  }
+
+  fun completeReadyInstall(onOpenExternalUrl: (String) -> Unit) {
+    val current = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+    val sheet = current.sheet
+    val externalUrl = resolveExternalUpdateUrl(sheet)
+    viewModelScope.launch {
+      sheet.latestRelease?.tagName?.let { tag ->
+        if (tag.isNotBlank()) prefsRepository.saveSeenReleaseTag(tag)
+      }
+      sheet.latestCommit?.sha?.let { sha ->
+        if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
+      }
+      if (current.hasExternalPackage && externalUrl != null) {
+        onOpenExternalUrl(externalUrl)
+      }
+      val versionLabel = sheet.targetVersionLabel
+      _appUpdateState.value =
+        AppUpdateUiState.UpToDate(
+          message =
+            if (current.hasExternalPackage) "Opened update package for v$versionLabel."
+            else "App updated to $versionLabel.",
+          justInstalled = true,
+        )
+    }
+  }
+
+  private fun resolveExternalUpdateUrl(sheet: UpdateSheetData): String? {
+    val release = sheet.latestRelease
+    if (release != null) {
+      val candidate = release.apkDownloadUrl.ifBlank { release.htmlUrl }
+      if (candidate.startsWith("https://")) return candidate
+    }
+    val buildUrl = sheet.latestBuild?.htmlUrl.orEmpty()
+    if (buildUrl.startsWith("https://")) return buildUrl
+    val commitUrl = sheet.latestCommit?.htmlUrl.orEmpty()
+    if (commitUrl.startsWith("https://")) return commitUrl
+    return if (sheet.repoSlug.isNotBlank()) "https://github.com/${sheet.repoSlug}/releases" else null
   }
 
   fun completeOnboarding(startGreeting: Boolean = true) {
