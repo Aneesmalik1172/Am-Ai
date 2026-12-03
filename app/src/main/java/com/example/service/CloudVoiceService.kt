@@ -37,8 +37,7 @@ object CloudVoiceService {
   private const val GOOGLE_VOICES_URL = "https://texttospeech.googleapis.com/v1/voices"
   private const val GOOGLE_SYNTHESIZE_URL = "https://texttospeech.googleapis.com/v1/text:synthesize"
 
-  private const val DEFAULT_ELEVENLABS_FEMALE = "21m00Tcm4TlvDq8ikWAM" // Rachel
-  private const val DEFAULT_ELEVENLABS_MALE = "pNInz6obpgDQGcFmaJgB" // Adam
+  const val DEFAULT_ELEVENLABS_VOICE_ID = "Rcmg1zp5qDXiFDjD2zzR"
 
   fun sanitizeConfiguredKey(raw: String?): String {
     val clean = raw?.trim().orEmpty()
@@ -53,12 +52,15 @@ object CloudVoiceService {
     return clean
   }
 
+  fun redactKey(message: String, apiKey: String): String {
+    val cleanKey = apiKey.trim()
+    if (cleanKey.length < 6) return message
+    return message.replace(cleanKey, "[REDACTED]")
+  }
+
   fun resolveDefaultBuildVoiceConfig(): Pair<VoiceProvider, String> {
     val elevenKey = sanitizeConfiguredKey(BuildConfig.ELEVENLABS_API_KEY)
-    if (elevenKey.isNotEmpty()) {
-      return (inferProviderFromKey(elevenKey) ?: VoiceProvider.ELEVENLABS) to elevenKey
-    }
-    return VoiceProvider.LOCAL_DEFAULT to ""
+    return VoiceProvider.ELEVENLABS to elevenKey
   }
 
   fun inferProviderFromKey(rawKey: String): VoiceProvider? {
@@ -94,9 +96,9 @@ object CloudVoiceService {
     withContext(Dispatchers.IO) {
       runCatching {
         if (provider == VoiceProvider.LOCAL_DEFAULT) {
-          return@runCatching "Local device voice is active."
+          return@runCatching "Device fallback voice active."
         }
-        val cleanKey = apiKey.trim()
+        val cleanKey = sanitizeConfiguredKey(apiKey)
         require(cleanKey.length >= 12) {
           "Please enter a valid API key for ${provider.label}."
         }
@@ -112,9 +114,20 @@ object CloudVoiceService {
             VoiceProvider.OPENAI_TTS -> verifyOpenAiVoiceKey(cleanKey)
             VoiceProvider.ELEVENLABS -> verifyElevenLabsKey(cleanKey, customVoiceId)
             VoiceProvider.GOOGLE_CLOUD_TTS -> verifyGoogleCloudTtsKey(cleanKey)
-            VoiceProvider.LOCAL_DEFAULT -> "Local device voice active."
+            VoiceProvider.LOCAL_DEFAULT -> "Device fallback voice active."
           }
         }
+      }.recoverCatching { err ->
+        val safeMsg = redactKey(err.message ?: "Voice key verification failed.", apiKey)
+        if (err is CloudVoiceException) {
+          throw CloudVoiceException(
+            httpCode = err.httpCode,
+            isAuthOrExpired = err.isAuthOrExpired,
+            isConnectivityIssue = err.isConnectivityIssue,
+            message = safeMsg,
+          )
+        }
+        throw IllegalStateException(safeMsg)
       }
     }
 
@@ -129,22 +142,22 @@ object CloudVoiceService {
     customVoiceId: String = "",
   ): File =
     withContext(Dispatchers.IO) {
-      val cleanKey = apiKey.trim()
+      val cleanKey = sanitizeConfiguredKey(apiKey)
       if (provider == VoiceProvider.LOCAL_DEFAULT || cleanKey.isBlank()) {
         throw CloudVoiceException(
           isAuthOrExpired = true,
-          message = "Custom voice API key missing.",
+          message = "ElevenLabs API key is not configured.",
         )
       }
       if (!hasActiveNetwork(context)) {
         throw CloudVoiceException(
           isConnectivityIssue = true,
-          message = "Network unavailable — reverting to local voice.",
+          message = "Internet connection unavailable for ElevenLabs voice.",
         )
       }
 
       val cacheDir = File(context.cacheDir, "cloud_voice_cache").apply { mkdirs() }
-      val outFile = File.createTempFile("amai_tts_", ".mp3", cacheDir)
+      val outFile = File.createTempFile("amy_tts_", ".mp3", cacheDir)
 
       try {
         withTimeout(22_000L) {
@@ -152,24 +165,31 @@ object CloudVoiceService {
             VoiceProvider.OPENAI_TTS ->
               synthesizeOpenAi(cleanKey, text, speed, voiceStyle, customVoiceId, outFile)
             VoiceProvider.ELEVENLABS ->
-              synthesizeElevenLabs(cleanKey, text, speed, voiceStyle, customVoiceId, outFile)
+              synthesizeElevenLabs(cleanKey, text, speed, customVoiceId, outFile)
             VoiceProvider.GOOGLE_CLOUD_TTS ->
               synthesizeGoogleCloud(cleanKey, text, language, speed, voiceStyle, customVoiceId, outFile)
             VoiceProvider.LOCAL_DEFAULT ->
-              throw CloudVoiceException(message = "Local provider selected.")
+              throw CloudVoiceException(message = "Local device fallback selected.")
           }
         }
         if (!outFile.exists() || outFile.length() < 128L) {
-          throw CloudVoiceException(message = "Synthesized audio stream was empty.")
+          throw CloudVoiceException(message = "ElevenLabs returned an empty audio stream.")
         }
         outFile
       } catch (t: Throwable) {
         outFile.delete()
-        if (t is CloudVoiceException) throw t
+        val safeMsg = redactKey(t.localizedMessage ?: "Voice synthesis failed.", cleanKey)
+        if (t is CloudVoiceException) {
+          throw CloudVoiceException(
+            httpCode = t.httpCode,
+            isAuthOrExpired = t.isAuthOrExpired,
+            isConnectivityIssue = t.isConnectivityIssue,
+            message = redactKey(t.message ?: safeMsg, cleanKey),
+          )
+        }
         throw CloudVoiceException(
           isConnectivityIssue = t is IOException,
-          message = t.localizedMessage ?: "Custom voice API request failed.",
-          cause = t,
+          message = safeMsg,
         )
       }
     }
@@ -229,17 +249,17 @@ object CloudVoiceService {
 
     if (voicesReadMissingPerm) {
       // Key may be scoped strictly to text-to-speech; verify directly with a lightweight synthesis probe.
-      val probeFile = File.createTempFile("amai_probe_", ".mp3")
+      val probeFile = File.createTempFile("amy_probe_", ".mp3")
       return try {
         synthesizeElevenLabsWithVoice(
           apiKey = apiKey,
           text = "Hi",
           speed = 1.0f,
-          voiceId = customVoiceId.trim().ifBlank { DEFAULT_ELEVENLABS_FEMALE },
+          voiceId = customVoiceId.trim().ifBlank { DEFAULT_ELEVENLABS_VOICE_ID },
           outFile = probeFile,
         )
-        val voiceNote = if (customVoiceId.isNotBlank()) " (Voice ID: ${customVoiceId.take(10)}…)" else ""
-        "ElevenLabs Neural Voice verified and activated$voiceNote."
+        val usedId = customVoiceId.trim().ifBlank { DEFAULT_ELEVENLABS_VOICE_ID }
+        "ElevenLabs Neural Voice verified and activated (Voice ID: $usedId)."
       } finally {
         probeFile.delete()
       }
@@ -327,47 +347,11 @@ object CloudVoiceService {
     apiKey: String,
     text: String,
     speed: Float,
-    voiceStyle: TtsVoiceStyle,
     customVoiceId: String,
     outFile: File,
   ) {
-    val primaryVoiceId =
-      customVoiceId.trim().ifBlank {
-        if (voiceStyle == TtsVoiceStyle.MALE_DEEP) DEFAULT_ELEVENLABS_MALE else DEFAULT_ELEVENLABS_FEMALE
-      }
-    try {
-      synthesizeElevenLabsWithVoice(apiKey, text, speed, primaryVoiceId, outFile)
-    } catch (e: CloudVoiceException) {
-      if (e.httpCode == 404 && customVoiceId.isBlank()) {
-        val fallbackVoiceId = fetchFirstAvailableElevenLabsVoice(apiKey)
-        if (!fallbackVoiceId.isNullOrBlank() && fallbackVoiceId != primaryVoiceId) {
-          synthesizeElevenLabsWithVoice(apiKey, text, speed, fallbackVoiceId, outFile)
-          return
-        }
-      }
-      throw e
-    }
-  }
-
-  private fun fetchFirstAvailableElevenLabsVoice(apiKey: String): String? {
-    return runCatching {
-      val conn =
-        (URL(ELEVENLABS_VOICES_URL).openConnection() as HttpURLConnection).apply {
-          requestMethod = "GET"
-          connectTimeout = 8_000
-          readTimeout = 10_000
-          setRequestProperty("xi-api-key", apiKey)
-          setRequestProperty("Accept", "application/json")
-        }
-      try {
-        if (conn.responseCode !in 200..299) return@runCatching null
-        val body = readStreamSafe(conn.inputStream)
-        val voices = JSONObject(body).optJSONArray("voices") ?: return@runCatching null
-        voices.optJSONObject(0)?.optString("voice_id")?.trim()?.takeIf { it.isNotEmpty() }
-      } finally {
-        conn.disconnect()
-      }
-    }.getOrNull()
+    val primaryVoiceId = customVoiceId.trim().ifBlank { DEFAULT_ELEVENLABS_VOICE_ID }
+    synthesizeElevenLabsWithVoice(apiKey, text, speed, primaryVoiceId, outFile)
   }
 
   private fun synthesizeElevenLabsWithVoice(
@@ -384,8 +368,10 @@ object CloudVoiceService {
         .put(
           "voice_settings",
           JSONObject()
-            .put("stability", 0.45)
-            .put("similarity_boost", 0.78)
+            .put("stability", 0.42)
+            .put("similarity_boost", 0.80)
+            .put("style", 0.35)
+            .put("use_speaker_boost", true)
             .put("speed", speed.coerceIn(0.7f, 1.2f).toDouble()),
         )
 

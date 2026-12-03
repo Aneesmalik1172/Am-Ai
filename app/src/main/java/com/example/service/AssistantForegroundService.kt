@@ -44,6 +44,7 @@ private const val NOTIFICATION_ID = 9401
 class AssistantForegroundService : Service() {
   private var windowManager: WindowManager? = null
   private var overlayView: View? = null
+  private var currentStatusText: String = ""
 
   override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,8 +61,18 @@ class AssistantForegroundService : Service() {
         stopSelf()
         return START_NOT_STICKY
       }
+      ACTION_UPDATE_STATUS -> {
+        val status = intent.getStringExtra(EXTRA_STATUS_TEXT).orEmpty().trim()
+        if (status.isNotEmpty()) {
+          currentStatusText = status
+        }
+        startForegroundCompat()
+        return START_STICKY
+      }
       ACTION_UPDATE_OVERLAY -> {
         val showOverlay = intent.getBooleanExtra(EXTRA_SHOW_OVERLAY, false)
+        val status = intent.getStringExtra(EXTRA_STATUS_TEXT).orEmpty().trim()
+        if (status.isNotEmpty()) currentStatusText = status
         startForegroundCompat()
         if (showOverlay) showOverlayBubble() else removeOverlayBubble()
         return START_STICKY
@@ -159,10 +170,11 @@ class AssistantForegroundService : Service() {
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
       )
 
+    val contentText = currentStatusText.ifBlank { getString(R.string.fg_notification_text) }
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_tile_amai)
       .setContentTitle(getString(R.string.fg_notification_title))
-      .setContentText(getString(R.string.fg_notification_text))
+      .setContentText(contentText)
       .setOngoing(true)
       .setPriority(NotificationCompat.PRIORITY_LOW)
       .setContentIntent(openPendingIntent)
@@ -430,22 +442,22 @@ class AssistantForegroundService : Service() {
       innerRect.set(cx - innerRingR, cy - innerRingR, cx + innerRingR, cy + innerRingR)
       canvas.drawArc(innerRect, 360f - phase * 1.3f, 80f, false, innerArcPaint)
 
-      // Luminous "AM" cyber monogram
-      textPaint.textSize = coreR * 0.62f
+      // Luminous "AMY" cyber monogram
+      textPaint.textSize = coreR * 0.48f
       textPaint.shader =
         LinearGradient(
-          cx - coreR * 0.45f,
+          cx - coreR * 0.50f,
           cy,
-          cx + coreR * 0.45f,
+          cx + coreR * 0.50f,
           cy,
           intArrayOf(Color.parseColor("#00F0FF"), Color.WHITE, Color.parseColor("#C084FC")),
           null,
           Shader.TileMode.CLAMP,
         )
       val textY = cy + textPaint.textSize * 0.16f
-      canvas.drawText("AM", cx, textY, textPaint)
+      canvas.drawText("AMY", cx, textY, textPaint)
 
-      // 3 animated micro equalizer bars underneath "AM"
+      // 3 animated micro equalizer bars underneath "AMY"
       val barW = 2.2f * density
       val barGap = 2.6f * density
       val barsWidth = 3 * barW + 2 * barGap
@@ -481,10 +493,17 @@ class AssistantForegroundService : Service() {
     const val ACTION_START = "com.example.action.START_ASSISTANT_FG"
     const val ACTION_STOP = "com.example.action.STOP_ASSISTANT_FG"
     const val ACTION_UPDATE_OVERLAY = "com.example.action.UPDATE_OVERLAY"
+    const val ACTION_UPDATE_STATUS = "com.example.action.UPDATE_STATUS"
     const val EXTRA_SHOW_OVERLAY = "extra_show_overlay"
     const val EXTRA_START_LISTENING = "extra_start_listening"
+    const val EXTRA_STATUS_TEXT = "extra_status_text"
 
-    fun syncService(context: Context, enabled: Boolean, showOverlay: Boolean) {
+    fun syncService(
+      context: Context,
+      enabled: Boolean,
+      showOverlay: Boolean,
+      statusText: String = "",
+    ) {
       try {
         if (!enabled) {
           context.stopService(Intent(context, AssistantForegroundService::class.java))
@@ -503,6 +522,7 @@ class AssistantForegroundService : Service() {
           Intent(context, AssistantForegroundService::class.java).apply {
             action = ACTION_UPDATE_OVERLAY
             putExtra(EXTRA_SHOW_OVERLAY, showOverlay)
+            if (statusText.isNotBlank()) putExtra(EXTRA_STATUS_TEXT, statusText)
           }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
           context.startForegroundService(intent)

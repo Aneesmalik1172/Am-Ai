@@ -307,7 +307,7 @@ fun ChatScreen(
                 modifier =
                   Modifier.clickable {
                     val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cb.setPrimaryClip(ClipData.newPlainText("AM AI Reply", msg.text))
+                    cb.setPrimaryClip(ClipData.newPlainText("AMY AI Reply", msg.text))
                     feedbackToast = "Copied reply to clipboard"
                   },
               )
@@ -322,7 +322,7 @@ fun ChatScreen(
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, msg.text)
                       }
-                    context.startActivity(Intent.createChooser(share, "Share AM AI reply"))
+                    context.startActivity(Intent.createChooser(share, "Share AMY AI reply"))
                   },
               )
               val prevUserMsg =

@@ -19,6 +19,22 @@ sealed interface DeviceAction {
 
   data class OpenSystemPanel(val panel: SystemPanelType) : DeviceAction
 
+  data object OpenCamera : DeviceAction
+
+  data object OpenCalculator : DeviceAction
+
+  data object OpenDialer : DeviceAction
+
+  data object OpenLocationSettings : DeviceAction
+
+  data object OpenBatterySettings : DeviceAction
+
+  data class OpenAppSettings(val appQuery: String) : DeviceAction
+
+  data object TellDateTime : DeviceAction
+
+  data class CreateNote(val title: String, val content: String) : DeviceAction
+
   data class AdjustVolume(val direction: VolumeDirection) : DeviceAction
 
   data class SetBrightness(val percent: Int) : DeviceAction
@@ -73,12 +89,86 @@ enum class VolumeDirection {
   MUTE,
 }
 
+data class SafetyConfirmationSpec(
+  val actionTitle: String,
+  val detailSummary: String,
+  val spokenPrompt: String,
+)
+
 object DeviceCommandParser {
   private val backgroundClauseRegex =
     Regex(
       """(?:(?:tum|aap|please|تم|آپ)\s+)?(?:back\s*ground\s*(?:mein|me|pe|par|per)\s*(?:chale\s+|chali\s+)?(?:jao|chalo|raho)|go\s+to\s+background|run\s+in\s+background|minimize\s+app|بیک\s*گرا[ؤو]نڈ\s*(?:میں|پہ|پر|پے)?\s*(?:چلے\s+|چلی\s+)?(?:جاؤ|جائیں|چلو|آؤ|رہو))""",
       RegexOption.IGNORE_CASE,
     )
+
+  fun requiresSafetyConfirmation(action: DeviceAction): SafetyConfirmationSpec? {
+    return when (action) {
+      is DeviceAction.CallContact ->
+        SafetyConfirmationSpec(
+          actionTitle = "Confirm Phone Call",
+          detailSummary = "Place a phone call to ${action.target}",
+          spokenPrompt = "Should I place a phone call to ${action.target}? Please say confirm or cancel.",
+        )
+      is DeviceAction.SendSmsDraft -> {
+        val msgNote =
+          if (action.message.isNotBlank()) " with message \"${action.message}\"" else ""
+        SafetyConfirmationSpec(
+          actionTitle = "Confirm SMS Message",
+          detailSummary = "Send SMS to ${action.target}$msgNote",
+          spokenPrompt = "Should I send this SMS to ${action.target}$msgNote? Say confirm to proceed or cancel.",
+        )
+      }
+      is DeviceAction.SendWhatsAppDraft -> {
+        val msgNote =
+          if (action.message.isNotBlank()) " with message \"${action.message}\"" else ""
+        SafetyConfirmationSpec(
+          actionTitle = "Confirm WhatsApp Message",
+          detailSummary = "Open/send WhatsApp message to ${action.target}$msgNote",
+          spokenPrompt = "Should I prepare and send the WhatsApp message to ${action.target}$msgNote? Say confirm or cancel.",
+        )
+      }
+      else -> null
+    }
+  }
+
+  fun detectSensitiveActionIntent(rawText: String): SafetyConfirmationSpec? {
+    val lower = rawText.trim().lowercase()
+    if (lower.isEmpty()) return null
+    val hasPayment =
+      Regex("""\b(pay|payment|purchase|buy|order\s+now|checkout|transfer\s+money|send\s+money)\b""").containsMatchIn(lower)
+    if (hasPayment) {
+      return SafetyConfirmationSpec(
+        actionTitle = "Confirm Financial / Purchase Action",
+        detailSummary = rawText.trim(),
+        spokenPrompt = "This request involves a purchase or payment action. Please confirm if you want me to proceed.",
+      )
+    }
+    val hasDestructive =
+      Regex("""\b(delete|erase|wipe|remove\s+all|uninstall|clear\s+data|factory\s+reset)\b""").containsMatchIn(lower)
+    if (hasDestructive) {
+      return SafetyConfirmationSpec(
+        actionTitle = "Confirm Deletion / Uninstall",
+        detailSummary = rawText.trim(),
+        spokenPrompt = "This request deletes data or uninstalls something. Should I proceed? Say confirm or cancel.",
+      )
+    }
+    return null
+  }
+
+  fun isConfirmationAffirmative(rawText: String): Boolean {
+    val lower = rawText.trim().lowercase()
+    val token =
+      """(?:yes|yeah|yep|confirm|confirmed|do\s+it|proceed|go\s+ahead|send(?:\s+it)?|ok(?:ay)?|sure|haan|han|ji(?:\s+haan)?|kar\s+do|bhej\s+do|کر\s+دو|بھیج\s+دو|ہاں|جی\s*ہاں)"""
+    return Regex("""^$token(?:\s*,?\s*$token)*[.!۔]*$""").matches(lower)
+  }
+
+  fun isConfirmationNegative(rawText: String): Boolean {
+    val lower = rawText.trim().lowercase()
+    val token =
+      """(?:no|nope|cancel|stop|abort|don't|do\s+not|mat\s+karo|nahi|naheen|ruko|band\s+karo|نہیں|روکو|منسوخ)"""
+    return Regex("""^$token(?:\s*,?\s*$token)*[.!۔]*$""").matches(lower)
+  }
 
   fun parse(rawInput: String): DeviceAction? = parseAll(rawInput).firstOrNull()
 
@@ -125,7 +215,7 @@ object DeviceCommandParser {
         lower == "chup ho jao" ||
         lower == "khamosh" ||
         text.contains("چپ ہو جاؤ") ||
-        text.contains("بند کرو") && lower.length < 24
+        (text.contains("بند کرو") && lower.length < 24)
     ) {
       return DeviceAction.StopHandsFree
     }
@@ -138,7 +228,30 @@ object DeviceCommandParser {
       return DeviceAction.TriggerRoutine("DRIVING_MODE")
     }
 
-    // 2. Remember fact
+    // 2. Date & Time query
+    if (
+      Regex(
+        """^(?:what(?:'s|\s+is)\s+the\s+(?:time|date|day)|tell\s+(?:me\s+)?the\s+(?:time|date)|current\s+(?:time|date)|time\s+kya\s+(?:hua|hai)|waqt\s+kya|aaj\s+kya\s+(?:tarikh|date|din)\s+hai|آج\s+کیا\s+تاریخ\s+ہے|وقت\s+کیا\s+ہوا\s+ہے)\??$""",
+        RegexOption.IGNORE_CASE,
+      ).matches(lower)
+    ) {
+      return DeviceAction.TellDateTime
+    }
+
+    // 2b. Create note
+    val noteMatch =
+      Regex(
+        """^(?:create|save|add|take|write|make)\s+(?:a\s+)?note(?:\s+(?:titled|about|that|:))?\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+      ).find(text)
+    if (noteMatch != null) {
+      val content = noteMatch.groupValues[1].trim()
+      if (content.isNotEmpty()) {
+        return DeviceAction.CreateNote(title = content.take(36), content = content)
+      }
+    }
+
+    // 2c. Remember fact
     val rememberMatch =
       Regex(
         """^(?:(?:(?:hey|hi|ok)\s+)?[a-zA-Z0-9_]+\s*,\s*)?(?:please\s+)?(?:remember(?:\s+that)?|yaad\s+rakho(?:\s+ke)?)\s+(.+)$""",
@@ -212,7 +325,10 @@ object DeviceCommandParser {
       return DeviceAction.GlobalNav(GlobalNavAction.NOTIFICATIONS_SHADE)
     }
 
-    // 6. Battery check
+    // 6. Battery settings & Battery check
+    if (lower.contains("battery") && lower.contains("setting")) {
+      return DeviceAction.OpenBatterySettings
+    }
     if (
       lower.contains("battery") &&
         (lower.contains("check") ||
@@ -241,6 +357,9 @@ object DeviceCommandParser {
 
     // 9. Brightness direct control
     if (lower.contains("brightness")) {
+      if (lower.contains("setting")) {
+        return DeviceAction.OpenSystemPanel(SystemPanelType.DISPLAY_BRIGHTNESS)
+      }
       val pctMatch = Regex("""(\d{1,3})\s*%?""").find(lower)
       val pct =
         when {
@@ -252,7 +371,18 @@ object DeviceCommandParser {
       return DeviceAction.SetBrightness(pct)
     }
 
-    // 10. System settings panels (Wi-Fi, Bluetooth, Mobile data)
+    // 10. System settings panels (Wi-Fi, Bluetooth, Location, Display, App Settings)
+    if (lower.contains("location settings") || lower == "open location" || lower.contains("gps settings")) {
+      return DeviceAction.OpenLocationSettings
+    }
+    if (lower.contains("display settings") || lower.contains("screen settings")) {
+      return DeviceAction.OpenSystemPanel(SystemPanelType.DISPLAY_BRIGHTNESS)
+    }
+    val appSettingsMatch =
+      Regex("""^(?:open|show)\s+(.+?)\s+app\s+settings$""", RegexOption.IGNORE_CASE).find(text)
+    if (appSettingsMatch != null) {
+      return DeviceAction.OpenAppSettings(appSettingsMatch.groupValues[1].trim())
+    }
     if (lower.contains("wi-fi") || lower.contains("wifi")) {
       return DeviceAction.OpenSystemPanel(SystemPanelType.WIFI)
     }
@@ -261,6 +391,17 @@ object DeviceCommandParser {
     }
     if (lower.contains("mobile data") || lower.contains("cellular") || lower.contains("network settings")) {
       return DeviceAction.OpenSystemPanel(SystemPanelType.WIFI)
+    }
+
+    // 10b. Quick direct system utilities (Camera, Calculator, Dialer)
+    if (lower == "open camera" || lower == "camera kholo" || lower == "launch camera" || text == "کیمرہ کھولو") {
+      return DeviceAction.OpenCamera
+    }
+    if (lower == "open calculator" || lower == "calculator kholo" || lower == "launch calculator" || text == "کیلکولیٹر کھولو") {
+      return DeviceAction.OpenCalculator
+    }
+    if (lower == "open dialer" || lower == "open phone dialer" || lower == "dialer kholo") {
+      return DeviceAction.OpenDialer
     }
 
     // 11. Volume adjustments
@@ -386,7 +527,7 @@ object DeviceCommandParser {
     val openEn = Regex("""^(?:open|launch|start|kholo|کھولو|اوپن\s+کرو)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
     if (openEn != null) {
       val appTarget = openEn.groupValues[1].trim()
-      if (appTarget.equals("settings", ignoreCase = true) || appTarget.equals("system settings", ignoreCase = true)) {
+      if (appTarget.equals("settings", ignoreCase = true) || appTarget.equals("system settings", ignoreCase = true) || appTarget.equals("android settings", ignoreCase = true)) {
         return DeviceAction.OpenSystemPanel(SystemPanelType.SETTINGS_MAIN)
       }
       return DeviceAction.OpenApp(appTarget)

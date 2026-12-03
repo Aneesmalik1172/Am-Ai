@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.provider.Telephony
 import android.telephony.SmsManager
@@ -26,6 +27,9 @@ import com.example.domain.DeviceAction
 import com.example.domain.GlobalNavAction
 import com.example.domain.SystemPanelType
 import com.example.domain.VolumeDirection
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private const val TAG = "DeviceCommandExecutor"
 
@@ -93,6 +97,18 @@ class DeviceCommandExecutor(private val context: Context) {
     )
   }
 
+  fun listInstalledAppSummaries(limit: Int = 90): String {
+    val pm = context.packageManager
+    val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+    val activities = pm.queryIntentActivities(mainIntent, 0)
+    return activities
+      .map { info -> info.loadLabel(pm).toString().trim() to info.activityInfo.packageName }
+      .distinctBy { it.second }
+      .sortedBy { it.first.lowercase() }
+      .take(limit)
+      .joinToString(", ") { (label, pkg) -> "$label ($pkg)" }
+  }
+
   fun execute(action: DeviceAction): CommandExecutionResult {
     return when (action) {
       is DeviceAction.OpenApp -> launchInstalledApp(action.appQuery)
@@ -112,6 +128,19 @@ class DeviceCommandExecutor(private val context: Context) {
         )
       }
       is DeviceAction.OpenSystemPanel -> openSystemPanel(action.panel)
+      is DeviceAction.OpenCamera -> openCamera()
+      is DeviceAction.OpenCalculator -> openCalculator()
+      is DeviceAction.OpenDialer -> openDialer()
+      is DeviceAction.OpenLocationSettings -> openLocationSettings()
+      is DeviceAction.OpenBatterySettings -> openBatterySettings()
+      is DeviceAction.OpenAppSettings -> openAppDetailsSettings(action.appQuery)
+      is DeviceAction.TellDateTime -> tellCurrentDateTime()
+      is DeviceAction.CreateNote ->
+        CommandExecutionResult(
+          handled = true,
+          actionLabel = "Note Saved: ${action.title}",
+          assistantNote = "Created note \"${action.content}\" in AMY AI Memories.",
+        )
       is DeviceAction.AdjustVolume -> adjustVolume(action.direction)
       is DeviceAction.SetBrightness -> setScreenBrightness(action.percent)
       is DeviceAction.ToggleDnd -> toggleDoNotDisturb(action.enable)
@@ -140,7 +169,7 @@ class DeviceCommandExecutor(private val context: Context) {
         CommandExecutionResult(
           handled = true,
           actionLabel = "Background Mode Active",
-          assistantNote = "Moved AM AI to background mode with floating orb and foreground service enabled.",
+          assistantNote = "Moved AMY AI to background mode with floating orb and foreground service enabled.",
         )
       is DeviceAction.StopHandsFree ->
         CommandExecutionResult(
@@ -151,7 +180,7 @@ class DeviceCommandExecutor(private val context: Context) {
     }
   }
 
-  private fun launchInstalledApp(rawQuery: String): CommandExecutionResult {
+  fun launchInstalledApp(rawQuery: String): CommandExecutionResult {
     val cleanQuery = normalizeAppQuery(rawQuery)
     val pm = context.packageManager
     val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
@@ -161,6 +190,9 @@ class DeviceCommandExecutor(private val context: Context) {
       activities.firstOrNull { info ->
         info.loadLabel(pm).toString().lowercase() == cleanQuery
       }
+        ?: activities.firstOrNull { info ->
+          info.loadLabel(pm).toString().lowercase().startsWith(cleanQuery)
+        }
         ?: activities.firstOrNull { info ->
           val label = info.loadLabel(pm).toString().lowercase()
           val pkg = info.activityInfo.packageName.lowercase()
@@ -181,13 +213,16 @@ class DeviceCommandExecutor(private val context: Context) {
       }
     }
 
-    // Direct package fallbacks for popular apps when label/query uses regional spelling
     val fallbackPackages =
       when {
         cleanQuery.contains("whatsapp") -> listOf("com.whatsapp", "com.whatsapp.w4b")
         cleanQuery.contains("youtube") -> listOf("com.google.android.youtube")
         cleanQuery.contains("chrome") -> listOf("com.android.chrome")
         cleanQuery.contains("google") -> listOf("com.google.android.googlequicksearchbox", "com.android.chrome")
+        cleanQuery.contains("instagram") -> listOf("com.instagram.android")
+        cleanQuery.contains("telegram") -> listOf("org.telegram.messenger", "org.telegram.messenger.web")
+        cleanQuery.contains("facebook") -> listOf("com.facebook.katana", "com.facebook.lite")
+        cleanQuery.contains("maps") -> listOf("com.google.android.apps.maps")
         else -> emptyList()
       }
     for (pkg in fallbackPackages) {
@@ -232,9 +267,116 @@ class DeviceCommandExecutor(private val context: Context) {
         "ٹک ٹاک" to "tiktok",
         "جی میل" to "gmail",
         "میپس" to "maps",
+        "ٹیلیگرام" to "telegram",
+        "گیلری" to "gallery",
       )
     urduAliases.entries.firstOrNull { (k, _) -> trimmed.contains(k) }?.let { return it.value }
     return trimmed
+  }
+
+  private fun openCamera(): CommandExecutionResult {
+    return try {
+      val intent =
+        Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      context.startActivity(intent)
+      CommandExecutionResult(true, "Opened Camera", "Opened the device Camera.")
+    } catch (_: Exception) {
+      launchInstalledApp("Camera")
+    }
+  }
+
+  private fun openCalculator(): CommandExecutionResult {
+    return try {
+      val intent =
+        Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_CALCULATOR)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      context.startActivity(intent)
+      CommandExecutionResult(true, "Opened Calculator", "Opened the Calculator app.")
+    } catch (_: Exception) {
+      launchInstalledApp("Calculator")
+    }
+  }
+
+  private fun openDialer(): CommandExecutionResult {
+    return try {
+      val intent = Intent(Intent.ACTION_DIAL).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      context.startActivity(intent)
+      CommandExecutionResult(true, "Opened Dialer", "Opened the Phone Dialer.")
+    } catch (_: Exception) {
+      launchInstalledApp("Phone")
+    }
+  }
+
+  private fun openLocationSettings(): CommandExecutionResult {
+    return try {
+      context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+      CommandExecutionResult(true, "Opened Location Settings", "Opened device Location settings.")
+    } catch (e: Exception) {
+      CommandExecutionResult(false, "Location settings unavailable", "Could not open Location settings: ${e.localizedMessage}")
+    }
+  }
+
+  private fun openBatterySettings(): CommandExecutionResult {
+    return try {
+      val intent = Intent(Intent.ACTION_POWER_USAGE_SUMMARY).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      context.startActivity(intent)
+      CommandExecutionResult(true, "Opened Battery Settings", "Opened device Battery settings.")
+    } catch (_: Exception) {
+      try {
+        context.startActivity(Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        CommandExecutionResult(true, "Opened Battery Settings", "Opened device Battery Saver settings.")
+      } catch (e: Exception) {
+        CommandExecutionResult(false, "Battery settings unavailable", "Could not open Battery settings: ${e.localizedMessage}")
+      }
+    }
+  }
+
+  private fun openAppDetailsSettings(appQuery: String): CommandExecutionResult {
+    val cleanQuery = normalizeAppQuery(appQuery)
+    val pm = context.packageManager
+    val targetPkg =
+      if (cleanQuery.isBlank() || cleanQuery == "amy" || cleanQuery == "amy ai") {
+        context.packageName
+      } else {
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).addCategory(Intent.CATEGORY_LAUNCHER)
+        pm.queryIntentActivities(mainIntent, 0)
+          .firstOrNull { info ->
+            val label = info.loadLabel(pm).toString().lowercase()
+            val pkg = info.activityInfo.packageName.lowercase()
+            label == cleanQuery || label.contains(cleanQuery) || pkg.contains(cleanQuery)
+          }
+          ?.activityInfo
+          ?.packageName
+      }
+
+    if (targetPkg.isNullOrBlank()) {
+      return CommandExecutionResult(
+        handled = false,
+        actionLabel = "App settings not found",
+        assistantNote = "Could not find an installed app matching \"$appQuery\" to open its App Settings.",
+      )
+    }
+
+    return try {
+      val intent =
+        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$targetPkg"))
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      context.startActivity(intent)
+      CommandExecutionResult(true, "Opened $appQuery Settings", "Opened Android App Settings for $appQuery.")
+    } catch (e: Exception) {
+      CommandExecutionResult(false, "App settings error", "Could not open app settings: ${e.localizedMessage}")
+    }
+  }
+
+  private fun tellCurrentDateTime(): CommandExecutionResult {
+    val now = Date()
+    val dateStr = SimpleDateFormat("EEEE, MMMM d, yyyy", Locale.getDefault()).format(now)
+    val timeStr = SimpleDateFormat("h:mm a", Locale.getDefault()).format(now)
+    return CommandExecutionResult(
+      handled = true,
+      actionLabel = timeStr,
+      assistantNote = "Today is $dateStr and the current time is $timeStr.",
+    )
   }
 
   private fun placeCall(target: String): CommandExecutionResult {
@@ -347,7 +489,7 @@ class DeviceCommandExecutor(private val context: Context) {
       return CommandExecutionResult(
         handled = false,
         actionLabel = "Notification Access needed",
-        assistantNote = "Notification Access is disabled. Opened Notification Access settings so the user can turn on AM AI.",
+        assistantNote = "Notification Access is disabled. Opened Notification Access settings so you can turn on AMY AI.",
       )
     }
     val items = AmNotificationListenerService.notifications.value
@@ -365,7 +507,7 @@ class DeviceCommandExecutor(private val context: Context) {
     return CommandExecutionResult(
       handled = true,
       actionLabel = "${items.size} notifications read",
-      assistantNote = "Latest device notifications:\n$summary\nSummarize these clearly for the user.",
+      assistantNote = "Latest device notifications:\n$summary\nSummarize these clearly for Mr AM.",
     )
   }
 
@@ -374,7 +516,7 @@ class DeviceCommandExecutor(private val context: Context) {
       return CommandExecutionResult(
         handled = false,
         actionLabel = "READ_SMS permission needed",
-        assistantNote = "SMS permission is not granted yet. Ask the user to allow SMS in Setup or Settings.",
+        assistantNote = "SMS permission is not granted yet. Ask Mr AM to allow SMS in Setup or Settings.",
       )
     }
     return try {
@@ -417,7 +559,7 @@ class DeviceCommandExecutor(private val context: Context) {
       return CommandExecutionResult(
         handled = false,
         actionLabel = "Accessibility needed",
-        assistantNote = "AM AI Accessibility Service is not enabled yet. Opened Accessibility Settings.",
+        assistantNote = "AMY AI Accessibility Service is not enabled yet. Opened Accessibility Settings.",
       )
     }
     val screenText = svc.readActiveScreenText()
@@ -438,7 +580,7 @@ class DeviceCommandExecutor(private val context: Context) {
       openAccessibilitySettings()
       return CommandExecutionResult(false, "Accessibility needed", "Accessibility Service is disabled. Opened Accessibility Settings.")
     }
-    val ok = svc.tapByText(label)
+    val ok = svc.tapByTextOrDesc(label)
     return if (ok) {
       CommandExecutionResult(true, "Tapped \"$label\"", "Tapped UI element matching \"$label\" on screen.")
     } else {
@@ -452,12 +594,12 @@ class DeviceCommandExecutor(private val context: Context) {
       openAccessibilitySettings()
       return CommandExecutionResult(false, "Accessibility needed", "Accessibility Service is disabled. Opened Accessibility Settings.")
     }
-    val ok = svc.typeIntoActiveField(text, autoSend)
+    val ok = svc.typeIntoField(text = text, fieldHint = "", submitSearch = autoSend)
     return if (ok) {
       CommandExecutionResult(
         handled = true,
-        actionLabel = if (autoSend) "Typed & tapped Send" else "Typed text on screen",
-        assistantNote = "Entered \"$text\" into the active input field" + if (autoSend) " and tapped Send." else ".",
+        actionLabel = if (autoSend) "Typed & submitted" else "Typed text on screen",
+        assistantNote = "Entered \"$text\" into the active input field" + if (autoSend) " and submitted." else ".",
       )
     } else {
       CommandExecutionResult(false, "No active text field", "Could not find an editable text box on the active screen.")
@@ -470,7 +612,7 @@ class DeviceCommandExecutor(private val context: Context) {
       openAccessibilitySettings()
       return CommandExecutionResult(false, "Accessibility needed", "Accessibility Service is disabled. Opened Accessibility Settings.")
     }
-    val ok = svc.scrollScreen(forward)
+    val ok = svc.scrollScreenWithFallback(forward)
     return CommandExecutionResult(
       handled = ok,
       actionLabel = if (forward) "Scrolled down" else "Scrolled up",
@@ -514,7 +656,7 @@ class DeviceCommandExecutor(private val context: Context) {
       return CommandExecutionResult(
         handled = false,
         actionLabel = "Write Settings needed",
-        assistantNote = "Opened Modify System Settings permission screen so AM AI can adjust brightness.",
+        assistantNote = "Opened Modify System Settings permission screen so AMY AI can adjust brightness.",
       )
     }
     return try {
@@ -543,7 +685,7 @@ class DeviceCommandExecutor(private val context: Context) {
       return CommandExecutionResult(
         handled = false,
         actionLabel = "DND Access needed",
-        assistantNote = "Opened Do Not Disturb access settings so AM AI can toggle DND.",
+        assistantNote = "Opened Do Not Disturb access settings so AMY AI can toggle DND.",
       )
     }
     return try {

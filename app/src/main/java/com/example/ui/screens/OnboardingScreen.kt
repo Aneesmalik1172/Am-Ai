@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Contacts
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DoNotDisturbOn
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HeadsetMic
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Layers
@@ -95,6 +96,8 @@ import com.example.R
 import com.example.data.AssistantPreferences
 import com.example.data.PermissionStatusSnapshot
 import com.example.service.AssistantTileService
+import com.example.service.CloudVoiceService
+import com.example.service.VoiceEngineStatus
 import com.example.ui.components.AmAiBrandBadge
 import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberTrial
@@ -116,10 +119,12 @@ fun OnboardingScreen(
   preferences: AssistantPreferences,
   permissions: PermissionStatusSnapshot,
   isSpeaking: Boolean,
+  voiceEngineStatus: VoiceEngineStatus = VoiceEngineStatus(),
   onSpeakGuide: (String) -> Unit,
   onStopSpeaking: () -> Unit,
   onSaveIdentity: (String, String) -> Unit,
   onVerifyAndSaveApiKey: (String, (Boolean, String?) -> Unit) -> Unit,
+  onSaveElevenLabsSettings: (String, Boolean, String, (Boolean, String) -> Unit) -> Unit = { _, _, _, cb -> cb(true, "") },
   onRefreshPermissions: () -> Unit,
   onEnableBackgroundService: (Boolean) -> Unit,
   onFinishOnboarding: () -> Unit,
@@ -129,25 +134,30 @@ fun OnboardingScreen(
   val lifecycleOwner = LocalLifecycleOwner.current
   var step by remember { mutableIntStateOf(1) }
   var userName by remember(preferences.userName) {
-    mutableStateOf(if (preferences.userName == "Sir") "" else preferences.userName)
+    mutableStateOf(if (preferences.userName == "Mr AM") "" else preferences.userName)
   }
   var assistantName by remember(preferences.assistantName) {
-    mutableStateOf(if (preferences.assistantName == "AM") "" else preferences.assistantName)
+    mutableStateOf(if (preferences.assistantName == "AMY") "" else preferences.assistantName)
   }
   var apiKeyInput by remember(preferences.userApiKey) { mutableStateOf(preferences.userApiKey) }
   var apiKeyBusy by remember { mutableStateOf(false) }
   var apiKeyStatus by remember { mutableStateOf<String?>(null) }
   var apiKeyIsError by remember { mutableStateOf(false) }
+
+  var elevenLabsKeyInput by remember { mutableStateOf("") }
+  var elevenLabsStatus by remember { mutableStateOf<String?>(null) }
+  var elevenLabsIsError by remember { mutableStateOf(false) }
   var voiceMuted by remember { mutableStateOf(false) }
 
-  val safeAssistant = assistantName.trim().ifEmpty { "AM" }
+  val safeAssistant = assistantName.trim().ifEmpty { "AMY" }
+  val elevenLabsAlreadyConfigured = voiceEngineStatus.elevenLabsConfigured
 
   fun guideSpeechForStep(currentStep: Int): String =
     when (currentStep) {
       1 ->
-        "السلام علیکم، خوش آمدید! اوپر اپنا نام لکھیں تاکہ میں آپ کو آپ کے نام سے بلا سکوں، اور نیچے مجھے اپنا پسندیدہ نام دیں۔ اس کے بعد آگے بڑھیں۔"
+        "السلام علیکم مسٹر اے ایم، خوش آمدید! اوپر اپنا نام دیکھیں یا تبدیل کریں اور نیچے اسسٹنٹ کا نام ایمی رکھیں یا بدل دیں۔ اس کے بعد آگے بڑھیں۔"
       2 ->
-        "اب اپنی گوگل اے آئی اسٹوڈیو کی لگائیں۔ اوپر بٹن دبا کر مفت کی حاصل کریں، پھر یہاں پیسٹ کر کے سیو کر دیں۔"
+        "اب اپنی گوگل اے آئی اسٹوڈیو یا اوپن اے آئی کی لگائیں، اور اگر الیون لیبز کی پہلے سے کنفیگر نہیں تو یہاں پیسٹ کر دیں۔"
       3 ->
         "اب مجھے فون استعمال کرنے کی اجازت دیں۔ مائیکروفون، نوٹیفکیشن، کیمرہ، کالز اور پیغامات کی اجازت کے لیے نیچے الاؤ آل کا بٹن دبائیں۔"
       else ->
@@ -217,7 +227,7 @@ fun OnboardingScreen(
       Spacer(modifier = Modifier.width(12.dp))
       Column(modifier = Modifier.weight(1f)) {
         Text(
-          text = "Set up AM AI",
+          text = "Set up AMY AI",
           style = MaterialTheme.typography.titleMedium,
           color = Color.White,
           fontWeight = FontWeight.Bold,
@@ -277,7 +287,7 @@ fun OnboardingScreen(
             color = Color.White,
           )
           Text(
-            text = "Choose what your assistant should call you and give them a name.",
+            text = "Personal agent setup for your Android device.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -305,7 +315,7 @@ fun OnboardingScreen(
               OutlinedTextField(
                 value = userName,
                 onValueChange = { userName = it },
-                placeholder = { Text("Sir") },
+                placeholder = { Text("Mr AM") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 colors =
@@ -326,7 +336,7 @@ fun OnboardingScreen(
               OutlinedTextField(
                 value = assistantName,
                 onValueChange = { assistantName = it },
-                placeholder = { Text("AM") },
+                placeholder = { Text("AMY") },
                 singleLine = true,
                 shape = RoundedCornerShape(14.dp),
                 colors =
@@ -353,7 +363,7 @@ fun OnboardingScreen(
             ) {
               Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(18.dp))
               Spacer(modifier = Modifier.width(10.dp))
-              val safeUser = userName.trim().ifEmpty { "Sir" }
+              val safeUser = userName.trim().ifEmpty { "Mr AM" }
               Text(
                 text = "Preview: Assalam-o-Alaikum, $safeUser · \"$safeAssistant\"",
                 style = MaterialTheme.typography.bodyMedium,
@@ -363,7 +373,7 @@ fun OnboardingScreen(
           }
 
           Text(
-            text = "Stored locally on your device. Leave empty to use Sir and AM.",
+            text = "Stored locally on your device. Leave empty to use Mr AM and AMY.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -371,12 +381,12 @@ fun OnboardingScreen(
 
         2 -> {
           Text(
-            text = "Add your API key",
+            text = "Add your API keys",
             style = MaterialTheme.typography.headlineMedium,
             color = Color.White,
           )
           Text(
-            text = "Connect your Google AI Studio (Gemini) or OpenAI API key. $safeAssistant runs directly on your own key.",
+            text = "Connect your Google AI Studio (Gemini) or OpenAI API key, and verify your ElevenLabs voice key.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -433,7 +443,7 @@ fun OnboardingScreen(
               verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
               Text(
-                text = "YOUR API KEY",
+                text = "GEMINI / OPENAI API KEY",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
@@ -492,6 +502,95 @@ fun OnboardingScreen(
               }
             }
           }
+
+          Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = ObsidianSurface,
+            border = BorderStroke(1.dp, if (elevenLabsAlreadyConfigured) EmeraldAccent.copy(alpha = 0.5f) else AmberTrial.copy(alpha = 0.6f)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Column(
+              modifier = Modifier.padding(16.dp),
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                  Icons.Filled.GraphicEq,
+                  contentDescription = null,
+                  tint = if (elevenLabsAlreadyConfigured) EmeraldAccent else AmberTrial,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = "ELEVENLABS VOICE (${CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID})",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (elevenLabsAlreadyConfigured) EmeraldAccent else AmberTrial,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+              Text(
+                text =
+                  if (elevenLabsAlreadyConfigured) {
+                    "ElevenLabs voice key is configured for Voice ID ${CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID}. Enter a new key below only if you want to replace it."
+                  } else {
+                    "ElevenLabs API key was not injected from build Secrets yet. Paste your ElevenLabs API key below to activate AMY's primary voice."
+                  },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                OutlinedTextField(
+                  value = elevenLabsKeyInput,
+                  onValueChange = {
+                    elevenLabsKeyInput = it
+                    elevenLabsStatus = null
+                  },
+                  placeholder = {
+                    Text(
+                      if (elevenLabsAlreadyConfigured) "Configured securely (optional override)"
+                      else "Paste ElevenLabs key (sk_...)",
+                    )
+                  },
+                  singleLine = true,
+                  visualTransformation = PasswordVisualTransformation(),
+                  shape = RoundedCornerShape(14.dp),
+                  colors =
+                    OutlinedTextFieldDefaults.colors(
+                      focusedBorderColor = NeonCyan,
+                      unfocusedBorderColor = ObsidianOutline,
+                      focusedTextColor = Color.White,
+                      unfocusedTextColor = Color.White,
+                    ),
+                  modifier = Modifier.weight(1f).testTag("onboarding_elevenlabs_key_input"),
+                )
+                OutlinedButton(
+                  onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+                    if (pasted.isNotEmpty()) {
+                      elevenLabsKeyInput = pasted
+                      elevenLabsStatus = "Pasted ElevenLabs key."
+                      elevenLabsIsError = false
+                    }
+                  },
+                  shape = RoundedCornerShape(14.dp),
+                  border = BorderStroke(1.dp, ObsidianOutline),
+                ) {
+                  Icon(Icons.Filled.ContentPaste, contentDescription = "Paste ElevenLabs key", tint = SkyCyan, modifier = Modifier.size(18.dp))
+                }
+              }
+              if (!elevenLabsStatus.isNullOrBlank()) {
+                Text(
+                  text = elevenLabsStatus.orEmpty(),
+                  style = MaterialTheme.typography.bodySmall,
+                  color = if (elevenLabsIsError) CrimsonAlert else EmeraldAccent,
+                )
+              }
+            }
+          }
         }
 
         3 -> {
@@ -537,7 +636,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.Call,
             title = "Phone calls",
-            subtitle = "So it can place a call for you.",
+            subtitle = "So it can place a call for you (always confirms first).",
             granted = permissions.phoneCallsGranted,
             onClick = { singlePermLauncher.launch(Manifest.permission.CALL_PHONE) },
             testTag = "perm_calls_card",
@@ -553,7 +652,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.Sms,
             title = "SMS",
-            subtitle = "So it can announce and send text messages.",
+            subtitle = "So it can announce and send text messages after your confirmation.",
             granted = permissions.smsGranted,
             onClick = {
               multiPermLauncher.launch(
@@ -596,7 +695,7 @@ fun OnboardingScreen(
             color = Color.White,
           )
           Text(
-            text = "Battery is required — it is what stops it going quiet when the screen is off. The rest unlock full cross-app hands-free control.",
+            text = "Battery is required — it keeps $safeAssistant responsive across apps. Accessibility unlocks full cross-app automation.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -634,7 +733,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.NotificationsActive,
             title = "Notification access",
-            subtitle = "To read WhatsApp messages and know who is calling. Turn on \"AM AI\" in the list.",
+            subtitle = "To read WhatsApp messages and know who is calling. Turn on \"AMY AI\" in the list.",
             granted = permissions.notificationAccessEnabled,
             onClick = {
               context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
@@ -645,7 +744,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.AccessibilityNew,
             title = "Accessibility service",
-            subtitle = "So it can open apps, tap buttons, type messages, and read the screen. Turn on \"AM AI\".",
+            subtitle = "So it can open apps, tap buttons, type messages, and read the screen. Turn on \"AMY AI\".",
             granted = permissions.accessibilityEnabled,
             onClick = {
               context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -680,7 +779,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.HeadsetMic,
             title = "Default assistant",
-            subtitle = "Long-press power or swipe from a corner to call $safeAssistant, even on the lock screen. Pick \"AM AI\".",
+            subtitle = "Long-press power or swipe from a corner to call $safeAssistant. Pick \"AMY AI\".",
             granted = false,
             statusLabel = "Configure",
             onClick = {
@@ -696,7 +795,7 @@ fun OnboardingScreen(
           PermissionRowCard(
             icon = Icons.Filled.Tune,
             title = "Quick Settings tile (optional)",
-            subtitle = "Pin AM AI next to Wi-Fi and Airplane Mode in your notification shade for instant 1-tap launch.",
+            subtitle = "Pin AMY AI next to Wi-Fi and Airplane Mode in your notification shade for instant 1-tap launch.",
             granted = true,
             statusLabel = "Pin Tile",
             onClick = {
@@ -704,7 +803,7 @@ fun OnboardingScreen(
                 val sbm = context.getSystemService(StatusBarManager::class.java)
                 sbm?.requestAddTileService(
                   ComponentName(context, AssistantTileService::class.java),
-                  "AM AI",
+                  "AMY AI",
                   AndroidIcon.createWithResource(context, R.mipmap.ic_launcher),
                   context.mainExecutor,
                 ) {}
@@ -729,6 +828,7 @@ fun OnboardingScreen(
           }
           2 -> {
             val trimmed = apiKeyInput.trim()
+            val cleanVoice = elevenLabsKeyInput.trim()
             if (trimmed.isEmpty()) {
               apiKeyStatus = "Please get a free API key and paste it above to continue."
               apiKeyIsError = true
@@ -737,17 +837,32 @@ fun OnboardingScreen(
               }
             } else {
               apiKeyBusy = true
-              apiKeyStatus = "Verifying API key…"
+              apiKeyStatus = "Verifying API keys…"
               apiKeyIsError = false
               onVerifyAndSaveApiKey(trimmed) { ok, msg ->
-                apiKeyBusy = false
-                if (ok) {
+                if (!ok) {
+                  apiKeyBusy = false
+                  apiKeyStatus = msg ?: "Invalid API key"
+                  apiKeyIsError = true
+                } else if (cleanVoice.isNotBlank()) {
+                  onSaveElevenLabsSettings(cleanVoice, false, "") { vOk, vMsg ->
+                    apiKeyBusy = false
+                    if (vOk) {
+                      apiKeyStatus = msg
+                      apiKeyIsError = false
+                      elevenLabsStatus = vMsg
+                      elevenLabsIsError = false
+                      step = 3
+                    } else {
+                      elevenLabsStatus = vMsg
+                      elevenLabsIsError = true
+                    }
+                  }
+                } else {
+                  apiKeyBusy = false
                   apiKeyStatus = msg
                   apiKeyIsError = false
                   step = 3
-                } else {
-                  apiKeyStatus = msg ?: "Invalid API key"
-                  apiKeyIsError = true
                 }
               }
             }

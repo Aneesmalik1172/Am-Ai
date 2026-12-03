@@ -1,6 +1,8 @@
 package com.example.domain
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -92,6 +94,37 @@ class DeviceCommandParserTest {
     assertEquals(DeviceAction.ReadSmsInbox, DeviceCommandParser.parse("Read my SMS"))
     assertEquals(DeviceAction.SetBrightness(80), DeviceCommandParser.parse("Set brightness to 80%"))
     assertEquals(DeviceAction.ToggleDnd(true), DeviceCommandParser.parse("Turn on Do Not Disturb"))
+  }
+
+  @Test
+  fun `parses camera calculator dialer settings date time and notes`() {
+    assertEquals(DeviceAction.OpenCamera, DeviceCommandParser.parse("Open camera"))
+    assertEquals(DeviceAction.OpenCalculator, DeviceCommandParser.parse("Open calculator"))
+    assertEquals(DeviceAction.OpenDialer, DeviceCommandParser.parse("Open dialer"))
+    assertEquals(DeviceAction.OpenLocationSettings, DeviceCommandParser.parse("Open location settings"))
+    assertEquals(DeviceAction.OpenBatterySettings, DeviceCommandParser.parse("Open battery settings"))
+    assertEquals(DeviceAction.OpenAppSettings("WhatsApp"), DeviceCommandParser.parse("Open WhatsApp app settings"))
+    assertEquals(DeviceAction.TellDateTime, DeviceCommandParser.parse("What is the time"))
+    assertEquals(DeviceAction.CreateNote("buy milk", "buy milk"), DeviceCommandParser.parse("Create a note buy milk"))
+  }
+
+  @Test
+  fun `enforces safety confirmation for sensitive calls messages payments and deletions`() {
+    assertNotNull(DeviceCommandParser.requiresSafetyConfirmation(DeviceAction.CallContact("Ali")))
+    assertNotNull(DeviceCommandParser.requiresSafetyConfirmation(DeviceAction.SendSmsDraft("Ali", "Hi")))
+    assertNotNull(DeviceCommandParser.requiresSafetyConfirmation(DeviceAction.SendWhatsAppDraft("Ali", "Hi")))
+    assertNull(DeviceCommandParser.requiresSafetyConfirmation(DeviceAction.OpenCamera))
+
+    assertNotNull(DeviceCommandParser.detectSensitiveActionIntent("Pay 5000 rupees now"))
+    assertNotNull(DeviceCommandParser.detectSensitiveActionIntent("Delete my account"))
+    assertNull(DeviceCommandParser.detectSensitiveActionIntent("Open YouTube and search music"))
+
+    assertTrue(DeviceCommandParser.isConfirmationAffirmative("Yes confirm"))
+    assertTrue(DeviceCommandParser.isConfirmationAffirmative("haan kar do"))
+    assertFalse(DeviceCommandParser.isConfirmationAffirmative("Wait maybe"))
+    assertTrue(DeviceCommandParser.isConfirmationNegative("Cancel"))
+    assertTrue(DeviceCommandParser.isConfirmationNegative("nahi ruko"))
+    assertFalse(DeviceCommandParser.isConfirmationNegative("Yes"))
   }
 
   @Test

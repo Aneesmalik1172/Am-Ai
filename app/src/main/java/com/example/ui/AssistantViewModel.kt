@@ -1,14 +1,19 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import android.util.Log
+import android.widget.Toast
 import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
+import com.example.data.ApkInstallLaunchResult
+import com.example.data.ApkUpdateManager
+import com.example.data.ApkVerificationResult
 import com.example.data.AssistantMood
 import com.example.data.AssistantPreferences
 import com.example.data.AssistantRepository
@@ -30,18 +35,20 @@ import com.example.data.TtsVoiceStyle
 import com.example.data.VoiceLanguage
 import com.example.data.VoiceProvider
 import com.example.data.VoiceRoutine
+import com.example.domain.AgentTaskEngine
+import com.example.domain.AgentTaskState
 import com.example.domain.DeviceAction
 import com.example.domain.DeviceCommandParser
-import com.example.domain.LicenseManager
-import com.example.domain.LicenseUiStatus
-import com.example.domain.LicenseVerificationResult
 import com.example.domain.SystemPanelType
+import com.example.service.ApkInstallEvent
+import com.example.service.ApkInstallReceiver
 import com.example.service.AssistantForegroundService
 import com.example.service.CloudVoiceService
 import com.example.service.DeviceCommandExecutor
 import com.example.service.VoiceController
 import com.example.service.VoiceEngineStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -51,15 +58,20 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val TAG = "AssistantViewModel"
+
+private data class VoiceConfigTuple(
+  val provider: VoiceProvider,
+  val apiKey: String,
+  val customVoiceId: String,
+  val useCustomVoiceId: Boolean,
+)
 
 data class UpdateSheetData(
   val currentVersionLabel: String,
@@ -74,6 +86,12 @@ data class UpdateSheetData(
   val repoSlug: String = "",
 )
 
+data class AvailableUpdateSummary(
+  val sheet: UpdateSheetData,
+  val buildInProgress: Boolean = false,
+  val buildRunNumber: Int = 0,
+)
+
 sealed interface AppUpdateUiState {
   data object Idle : AppUpdateUiState
 
@@ -84,11 +102,16 @@ sealed interface AppUpdateUiState {
   data class Updating(
     val sheet: UpdateSheetData,
     val progress: Int,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val statusLabel: String = "Downloading update...",
   ) : AppUpdateUiState
 
   data class ReadyToInstall(
     val sheet: UpdateSheetData,
-    val hasExternalPackage: Boolean,
+    val verification: ApkVerificationResult? = null,
+    val installerMessage: String? = null,
+    val needsUnknownSourcesPermission: Boolean = false,
   ) : AppUpdateUiState
 
   data class UpToDate(
@@ -106,23 +129,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   private val geminiService = GeminiAssistantService()
   private val commandExecutor = DeviceCommandExecutor(appContext)
   val voiceController = VoiceController(appContext)
+  private val agentTaskEngine = AgentTaskEngine(appContext, commandExecutor, geminiService)
 
   val preferences: StateFlow<AssistantPreferences> =
     prefsRepository.preferences.stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(5_000L),
       initialValue = AssistantPreferences(),
-    )
-
-  private val _nowMs = MutableStateFlow(System.currentTimeMillis())
-
-  val licenseStatus: StateFlow<LicenseUiStatus> =
-    combine(preferences, _nowMs) { prefs, now ->
-      LicenseManager.evaluateStatus(prefs, now)
-    }.stateIn(
-      scope = viewModelScope,
-      started = SharingStarted.WhileSubscribed(5_000L),
-      initialValue = LicenseManager.evaluateStatus(AssistantPreferences()),
     )
 
   val messages: StateFlow<List<ChatMessage>> =
@@ -152,6 +165,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   val voiceAmplitude: StateFlow<Float> = voiceController.voiceAmplitude
   val usingGoogleTts: StateFlow<Boolean> = voiceController.usingGoogleTts
   val voiceEngineStatus: StateFlow<VoiceEngineStatus> = voiceController.engineStatus
+  val agentTaskState: StateFlow<AgentTaskState> = agentTaskEngine.state
+  val apkInstallEvents: StateFlow<ApkInstallEvent> = ApkInstallReceiver.installEvents
   val capturedNotifications = com.example.service.AmNotificationListenerService.notifications
   val accessibilityConnected = com.example.service.AmAccessibilityService.isConnected
 
@@ -177,6 +192,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
+  private val _voiceFallbackPrompt = MutableStateFlow<String?>(null)
+  val voiceFallbackPrompt: StateFlow<String?> = _voiceFallbackPrompt.asStateFlow()
+
+  private val _standbyMode = MutableStateFlow(false)
+  val standbyMode: StateFlow<Boolean> = _standbyMode.asStateFlow()
+
   private val _scanStreamingText = MutableStateFlow("")
   val scanStreamingText: StateFlow<String> = _scanStreamingText.asStateFlow()
 
@@ -198,9 +219,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   private val _appUpdateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
   val appUpdateState: StateFlow<AppUpdateUiState> = _appUpdateState.asStateFlow()
 
+  private val _availableUpdateSummary = MutableStateFlow<AvailableUpdateSummary?>(null)
+  val availableUpdateSummary: StateFlow<AvailableUpdateSummary?> = _availableUpdateSummary.asStateFlow()
+
   private val _moveToBackgroundSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
   val moveToBackgroundSignal: SharedFlow<Unit> = _moveToBackgroundSignal.asSharedFlow()
 
+  private var apkDownloadJob: Job? = null
+  private var updatePollingJob: Job? = null
+  @Volatile private var lastAutoUpdateCheckMs = 0L
+  @Volatile private var awaitingUnknownAppsPermission = false
   @Volatile private var handsFreeSessionActive = false
   @Volatile private var sessionGreetingPlayed = false
   @Volatile private var consecutiveIdleRetries = 0
@@ -208,43 +236,86 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   init {
     viewModelScope.launch {
       try {
-        val computedUid = LicenseManager.computeDeviceUid(appContext)
-        prefsRepository.ensureDeviceUidAndTrial(computedUid, System.currentTimeMillis())
-      } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize preferences/UID on startup", e)
-      }
-      try {
         repository.seedDefaultRoutinesIfEmpty()
       } catch (e: Exception) {
         Log.e(TAG, "Failed to seed default routines on startup", e)
       }
       refreshDeviceStatus()
     }
-    viewModelScope.launch {
-      while (isActive) {
-        delay(1_000L)
-        _nowMs.value = System.currentTimeMillis()
-      }
-    }
-    voiceController.setOnAutoRevertListener { reason, keyExpiredOrInvalid ->
+
+    voiceController.setOnVoiceUnavailableListener { reason, _ ->
+      _voiceFallbackPrompt.value = reason
       _statusBanner.value = reason
-      if (keyExpiredOrInvalid) {
-        viewModelScope.launch {
-          prefsRepository.revertToLocalVoice()
-        }
-      }
     }
+
     viewModelScope.launch {
       prefsRepository.preferences
-        .map { Triple(it.voiceProvider, it.customVoiceApiKey, it.customVoiceId) }
+        .map { VoiceConfigTuple(it.voiceProvider, it.customVoiceApiKey, it.customVoiceId, it.useCustomVoiceId) }
         .distinctUntilChanged()
-        .collect { (provider, key, voiceId) ->
+        .collect { cfg ->
           voiceController.updateCustomVoiceConfig(
-            provider = provider,
-            apiKey = key,
-            customVoiceId = voiceId,
+            provider = cfg.provider,
+            apiKey = cfg.apiKey,
+            customVoiceId = cfg.customVoiceId,
+            useCustomVoiceId = cfg.useCustomVoiceId,
           )
         }
+    }
+
+    viewModelScope.launch {
+      ApkInstallReceiver.installEvents.collect { evt ->
+        val current = _appUpdateState.value
+        when (evt) {
+          is ApkInstallEvent.PendingUserConfirmation,
+          is ApkInstallEvent.ConfirmationLaunched,
+          -> {
+            if (current is AppUpdateUiState.ReadyToInstall) {
+              _appUpdateState.value =
+                current.copy(
+                  needsUnknownSourcesPermission = false,
+                  installerMessage = "Android installer opened — tap Update to install.",
+                )
+            }
+          }
+          is ApkInstallEvent.Succeeded -> {
+            val tag = (current as? AppUpdateUiState.ReadyToInstall)?.sheet?.latestRelease?.tagName
+            if (!tag.isNullOrBlank()) prefsRepository.saveSeenReleaseTag(tag)
+            ApkUpdateManager.clearOldApks(appContext)
+            _availableUpdateSummary.value = null
+            _appUpdateState.value =
+              AppUpdateUiState.UpToDate(
+                message = "AMY AI updated to the latest version.",
+                justInstalled = true,
+              )
+          }
+          is ApkInstallEvent.Failed -> {
+            if (current is AppUpdateUiState.ReadyToInstall) {
+              _appUpdateState.value = current.copy(installerMessage = evt.message)
+            } else {
+              _appUpdateState.value = AppUpdateUiState.Error(evt.message)
+            }
+          }
+          is ApkInstallEvent.Idle -> Unit
+        }
+      }
+    }
+
+    viewModelScope.launch {
+      agentTaskEngine.state.collect { state ->
+        if (state.isRunning && preferences.value.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
+          runCatching {
+            val intent =
+              Intent(appContext, AssistantForegroundService::class.java).apply {
+                action = AssistantForegroundService.ACTION_UPDATE_STATUS
+                putExtra(
+                  AssistantForegroundService.EXTRA_STATUS_TEXT,
+                  "Step ${state.currentStepNumber}/${state.maxSteps}: ${state.statusMessage}",
+                )
+              }
+            appContext.startService(intent)
+          }
+        }
+      }
     }
   }
 
@@ -269,13 +340,30 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     com.example.service.AmNotificationListenerService.clearCaptured()
   }
 
+  fun approveTemporaryDeviceVoice() {
+    _voiceFallbackPrompt.value = null
+    voiceController.approveTemporaryDeviceFallback(approved = true, speakPendingText = true)
+    _statusBanner.value = "Temporary device voice enabled until ElevenLabs is restored."
+  }
+
+  fun dismissVoiceFallbackPrompt() {
+    _voiceFallbackPrompt.value = null
+  }
+
+  fun retryElevenLabsVoice() {
+    _voiceFallbackPrompt.value = null
+    val ok = voiceController.retryPrimaryVoice()
+    if (!ok) {
+      _voiceFallbackPrompt.value =
+        voiceEngineStatus.value.fallbackReason
+          ?: "ElevenLabs voice is unavailable right now. Check your key or internet connection."
+    } else {
+      _statusBanner.value = "ElevenLabs voice restored."
+    }
+  }
+
   fun startVoiceCapture(resetRetries: Boolean = true) {
     refreshDeviceStatus()
-    val status = LicenseManager.evaluateStatus(preferences.value, System.currentTimeMillis())
-    if (!status.isLicensedActive && !status.isTrialActive) {
-      _aiError.value = "24-hour free trial expired. Please activate your license key to continue."
-      return
-    }
     if (!_permissions.value.microphoneGranted) {
       _aiError.value = "Please grant Microphone permission first to speak with ${preferences.value.assistantName}."
       return
@@ -284,19 +372,20 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       consecutiveIdleRetries = 0
     }
     _aiError.value = null
-    handsFreeSessionActive = preferences.value.handsFreeAutoListen
+    val prefs = preferences.value
+    handsFreeSessionActive = prefs.handsFreeAutoListen
     voiceController.startListening(
-      language = preferences.value.voiceLanguage,
+      language = prefs.voiceLanguage,
       onResult = { transcript ->
         consecutiveIdleRetries = 0
         if (transcript.isNotBlank()) {
-          submitCommandOrChat(transcript, fromVoice = true)
+          handleVoiceTranscript(transcript)
         }
       },
       onError = { msg, retryable ->
         if (retryable && handsFreeSessionActive && _permissions.value.microphoneGranted) {
           consecutiveIdleRetries++
-          val backoffMs = if (consecutiveIdleRetries <= 3) 300L else 950L
+          val backoffMs = if (consecutiveIdleRetries <= 3) 400L else 1200L
           viewModelScope.launch {
             delay(backoffMs)
             if (handsFreeSessionActive && !_isGenerating.value && !voiceController.isSpeaking.value) {
@@ -311,6 +400,96 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         }
       },
     )
+  }
+
+  private fun handleVoiceTranscript(rawTranscript: String) {
+    val prefs = preferences.value
+    val (accepted, cleaned) = extractAfterWakePhrase(rawTranscript, prefs)
+    if (!accepted) {
+      if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+        startVoiceCapture(resetRetries = false)
+      }
+      return
+    }
+
+    if (cleaned.isEmpty()) {
+      // User spoke wake phrase alone ("Hey AMY") -> acknowledge gently and stay listening
+      val ack =
+        when (prefs.voiceLanguage) {
+          VoiceLanguage.URDU -> "جی ${prefs.userName}، فرمائیں؟"
+          VoiceLanguage.HINDI -> "जी ${prefs.userName}, बताइए?"
+          else -> "Yes ${prefs.userName}, I'm listening."
+        }
+      _statusBanner.value = "Wake trigger detected · Listening"
+      voiceController.speak(
+        text = ack,
+        language = prefs.voiceLanguage,
+        speed = prefs.ttsSpeed,
+        pitch = prefs.ttsPitch,
+        voiceStyle = prefs.ttsVoiceStyle,
+        muted = prefs.ttsMuted,
+        onDone = {
+          if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+            startVoiceCapture(resetRetries = true)
+          }
+        },
+        onBargeIn = {
+          if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+            startVoiceCapture(resetRetries = true)
+          }
+        },
+      )
+      return
+    }
+
+    submitCommandOrChat(cleaned, fromVoice = true)
+  }
+
+  private fun extractAfterWakePhrase(rawTranscript: String, prefs: AssistantPreferences): Pair<Boolean, String> {
+    val trimmed = rawTranscript.trim()
+    if (!prefs.wakePhraseEnabled) return true to trimmed
+
+    val configured = prefs.wakePhrase.trim().ifBlank { "Hey AMY" }
+    val candidates =
+      listOf(
+        configured,
+        "hey amy",
+        "ok amy",
+        "hi amy",
+        "amy",
+        "ارے ایمی",
+        "ہیلو ایمی",
+        "اے ایم وائی",
+      ).distinct()
+    val lower = trimmed.lowercase()
+
+    val prefixMatch = candidates.firstOrNull { lower.startsWith(it.lowercase()) }
+    if (prefixMatch != null) {
+      _standbyMode.value = false
+      val remainder =
+        trimmed
+          .substring(prefixMatch.length)
+          .trimStart(',', ' ', ':', '.', '!', '-', '،')
+          .trim()
+      return true to remainder
+    }
+
+    if (_standbyMode.value) {
+      val inlineMatch = candidates.firstOrNull { lower.contains(it.lowercase()) }
+      if (inlineMatch != null) {
+        _standbyMode.value = false
+        val idx = lower.indexOf(inlineMatch.lowercase())
+        val remainder =
+          trimmed
+            .substring((idx + inlineMatch.length).coerceAtMost(trimmed.length))
+            .trimStart(',', ' ', ':', '.', '!', '-', '،')
+            .trim()
+        return true to remainder
+      }
+      return false to ""
+    }
+
+    return true to trimmed
   }
 
   fun resumeHandsFreeIfNeeded() {
@@ -344,27 +523,21 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     if (sessionGreetingPlayed) return
     sessionGreetingPlayed = true
     viewModelScope.launch {
-      // Wait for DataStore preferences to load user's real saved name & assistant name
       val prefs = prefsRepository.preferences.first()
       refreshDeviceStatus()
-      val status = LicenseManager.evaluateStatus(prefs, System.currentTimeMillis())
-      if (!status.isLicensedActive && !status.isTrialActive) {
-        _aiError.value = "Your 24-hour free trial has ended. Tap Activate above to unlock AM AI."
-        return@launch
-      }
       handsFreeSessionActive = prefs.handsFreeAutoListen && _permissions.value.microphoneGranted
       val greeting =
         when (prefs.voiceLanguage) {
           VoiceLanguage.URDU ->
-            "السلام علیکم ${prefs.userName}۔ میں آپ کا اسسٹنٹ ${prefs.assistantName} ہوں۔ بتائیں، میں آپ کے لیے کیا کروں؟"
+            "السلام علیکم ${prefs.userName}۔ میں آپ کی اے آئی اسسٹنٹ ${prefs.assistantName} ہوں۔ بتائیں، میں آپ کے لیے کیا کروں؟"
           VoiceLanguage.HINDI ->
-            "नमस्ते ${prefs.userName}। मैं आपका एआई असिस्टेंट ${prefs.assistantName} हूँ। बताइए मैं आपकी क्या मदद कर सकता हूँ?"
+            "नमस्ते ${prefs.userName}। मैं आपकी एआई असिस्टेंट ${prefs.assistantName} हूँ। बताइए मैं आपकी क्या मदद करूँ?"
           VoiceLanguage.ARABIC ->
-            "السلام عليكم ${prefs.userName}. أنا مساعدك الذكي ${prefs.assistantName}. كيف يمكنني مساعدتك الآن؟"
+            "السلام عليكم ${prefs.userName}. أنا مساعدتك الذكية ${prefs.assistantName}. كيف يمكنني مساعدتك الآن؟"
           VoiceLanguage.PUNJABI ->
-            "السلام علیکم ${prefs.userName}۔ میں تہاڈا اے آئی اسسٹنٹ ${prefs.assistantName} آں، دسو میں تہاڈی کی مدد کر سکدا آں؟"
+            "السلام علیکم ${prefs.userName}۔ میں تہاڈی اے آئی اسسٹنٹ ${prefs.assistantName} آں، دسو میں کی مدد کراں؟"
           VoiceLanguage.ENGLISH_HINGLISH ->
-            "Assalam o Alaikum ${prefs.userName}. I am your AI assistant ${prefs.assistantName}. How can I help you today?"
+            "Assalam o Alaikum ${prefs.userName}. I am ${prefs.assistantName}, ready to help you."
         }
       _statusBanner.value = "${prefs.assistantName} ready · Speak anytime"
       voiceController.speak(
@@ -420,22 +593,102 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     _aiError.value = null
   }
 
+  fun confirmPendingAction() {
+    val prefs = preferences.value
+    agentTaskEngine.confirmPending { action, result ->
+      viewModelScope.launch {
+        repository.addMessage(
+          role = MessageRole.ASSISTANT,
+          text = result.assistantNote,
+          actionLabel = result.actionLabel,
+        )
+        _statusBanner.value = result.actionLabel
+        voiceController.speak(
+          text = result.assistantNote,
+          language = prefs.voiceLanguage,
+          speed = prefs.ttsSpeed,
+          pitch = prefs.ttsPitch,
+          voiceStyle = prefs.ttsVoiceStyle,
+          muted = prefs.ttsMuted,
+          onDone = {
+            if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+              startVoiceCapture()
+            }
+          },
+          onBargeIn = {
+            if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+              startVoiceCapture()
+            }
+          },
+        )
+      }
+    }
+  }
+
+  fun cancelPendingAction() {
+    val prefs = preferences.value
+    val msg = agentTaskEngine.cancelPendingOrRunning()
+    _statusBanner.value = msg
+    viewModelScope.launch {
+      repository.addMessage(role = MessageRole.ASSISTANT, text = msg, actionLabel = "Cancelled")
+      voiceController.speak(
+        text = msg,
+        language = prefs.voiceLanguage,
+        speed = prefs.ttsSpeed,
+        pitch = prefs.ttsPitch,
+        voiceStyle = prefs.ttsVoiceStyle,
+        muted = prefs.ttsMuted,
+        onDone = {
+          if (handsFreeSessionActive && _permissions.value.microphoneGranted) {
+            startVoiceCapture()
+          }
+        },
+      )
+    }
+  }
+
+  fun stopAgentTask() {
+    val msg = agentTaskEngine.cancelPendingOrRunning()
+    _statusBanner.value = msg
+  }
+
   fun submitCommandOrChat(rawText: String, fromVoice: Boolean = false) {
     val input = rawText.trim()
-    if (input.isEmpty() || _isGenerating.value) return
+    if (input.isEmpty()) return
 
-    val status = LicenseManager.evaluateStatus(preferences.value, System.currentTimeMillis())
-    if (!status.isLicensedActive && !status.isTrialActive) {
-      _aiError.value = "24-hour free trial expired. Please activate AM AI with a license key."
+    val prefs = preferences.value
+
+    // 1. Resolve active confirmation gate first (voice or text confirmation)
+    if (agentTaskState.value.pendingConfirmation != null) {
+      if (DeviceCommandParser.isConfirmationAffirmative(input)) {
+        viewModelScope.launch {
+          repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
+        }
+        confirmPendingAction()
+        return
+      }
+      if (DeviceCommandParser.isConfirmationNegative(input)) {
+        viewModelScope.launch {
+          repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
+        }
+        cancelPendingAction()
+        return
+      }
+    }
+
+    // 2. Allow stopping active background task cleanly at any moment
+    if (agentTaskState.value.isRunning && DeviceCommandParser.isConfirmationNegative(input)) {
+      stopAgentTask()
       return
     }
+
+    if (_isGenerating.value) return
 
     viewModelScope.launch {
       _aiError.value = null
       _isGenerating.value = true
       _streamingReply.value = ""
 
-      val prefs = preferences.value
       val labelList = mutableListOf<String>()
       val noteList = mutableListOf<String>()
       var shouldMoveToBackground = false
@@ -455,6 +708,111 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         noteList.add(result.second)
       } else {
         val parsedActions = DeviceCommandParser.parseAll(input)
+
+        // Check safety gate on parsed sensitive actions before executing
+        val sensitiveParsed = parsedActions.firstNotNullOfOrNull { DeviceCommandParser.requiresSafetyConfirmation(it) }
+        val sensitiveIntent = sensitiveParsed ?: DeviceCommandParser.detectSensitiveActionIntent(input)
+        val gatingAction =
+          parsedActions.firstOrNull { DeviceCommandParser.requiresSafetyConfirmation(it) != null }
+
+        if (sensitiveParsed != null && gatingAction != null) {
+          agentTaskEngine.requestDirectActionConfirmation(gatingAction, sensitiveParsed, input)
+          repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
+          repository.addMessage(
+            role = MessageRole.ASSISTANT,
+            text = sensitiveParsed.spokenPrompt,
+            actionLabel = "Awaiting Confirmation",
+          )
+          _statusBanner.value = sensitiveParsed.actionTitle
+          _streamingReply.value = null
+          _isGenerating.value = false
+          voiceController.speak(
+            text = sensitiveParsed.spokenPrompt,
+            language = prefs.voiceLanguage,
+            speed = prefs.ttsSpeed,
+            pitch = prefs.ttsPitch,
+            voiceStyle = prefs.ttsVoiceStyle,
+            muted = prefs.ttsMuted,
+            onDone = {
+              if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                startVoiceCapture()
+              }
+            },
+            onBargeIn = {
+              if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                startVoiceCapture()
+              }
+            },
+          )
+          return@launch
+        }
+
+        // Route multi-step cross-app UI goals to AgentTaskEngine
+        val singleOpenOnly = parsedActions.singleOrNull() is DeviceAction.OpenApp
+        val routeToAgentEngine =
+          (parsedActions.isEmpty() || singleOpenOnly) &&
+            agentTaskEngine.looksLikeAutomationGoal(input)
+
+        if (routeToAgentEngine) {
+          repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
+          _streamingReply.value = null
+          _isGenerating.value = false
+          _statusBanner.value = "Running automation: $input"
+          agentTaskEngine.startGoal(
+            scope = viewModelScope,
+            goal = input,
+            userApiKey = prefs.userApiKey,
+            onSpeak = { prompt ->
+              voiceController.speak(
+                text = prompt,
+                language = prefs.voiceLanguage,
+                speed = prefs.ttsSpeed,
+                pitch = prefs.ttsPitch,
+                voiceStyle = prefs.ttsVoiceStyle,
+                muted = prefs.ttsMuted,
+                onDone = {
+                  if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                    startVoiceCapture()
+                  }
+                },
+              )
+            },
+            onFinished = { _, summary, success ->
+              viewModelScope.launch {
+                repository.addMessage(
+                  role = MessageRole.ASSISTANT,
+                  text = summary,
+                  actionLabel = if (success) "Task Completed" else "Automation Stopped",
+                )
+                _statusBanner.value = summary.take(80)
+                voiceController.speak(
+                  text = summary,
+                  language = prefs.voiceLanguage,
+                  speed = prefs.ttsSpeed,
+                  pitch = prefs.ttsPitch,
+                  voiceStyle = prefs.ttsVoiceStyle,
+                  muted = prefs.ttsMuted,
+                  onDone = {
+                    if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                      startVoiceCapture()
+                    }
+                  },
+                  onBargeIn = {
+                    if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                      startVoiceCapture()
+                    }
+                  },
+                )
+              }
+            },
+          )
+          return@launch
+        }
+
+        if (sensitiveIntent != null && parsedActions.isEmpty()) {
+          noteList.add("Caution requested: ${sensitiveIntent.detailSummary}")
+        }
+
         for (parsedAction in parsedActions) {
           when (parsedAction) {
             is DeviceAction.RememberFact -> {
@@ -465,9 +823,16 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 content = parsedAction.factText,
               )
             }
+            is DeviceAction.CreateNote -> {
+              repository.addMemory(
+                tab = MemoryTab.NOTE,
+                category = "Voice Note",
+                title = parsedAction.title,
+                content = parsedAction.content,
+              )
+            }
             is DeviceAction.GoToBackground -> {
               shouldMoveToBackground = true
-              shouldPauseHandsFree = true
               prefsRepository.setBackgroundServiceEnabled(true)
               if (_permissions.value.overlayGranted) {
                 prefsRepository.setFloatingOverlayEnabled(true)
@@ -488,6 +853,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             is DeviceAction.CallContact,
             is DeviceAction.WebSearch,
             is DeviceAction.OpenSystemPanel,
+            is DeviceAction.OpenCamera,
+            is DeviceAction.OpenCalculator,
+            is DeviceAction.OpenDialer,
+            is DeviceAction.OpenLocationSettings,
+            is DeviceAction.OpenBatterySettings,
+            is DeviceAction.OpenAppSettings,
             is DeviceAction.SetAlarm,
             is DeviceAction.SetTimer,
             is DeviceAction.AddCalendarEvent, -> {
@@ -514,7 +885,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
 
       val continueListening =
-        fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree && !shouldMoveToBackground
+        fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree
       voiceController.beginStreamingSpeech(
         language = prefs.voiceLanguage,
         speed = prefs.ttsSpeed,
@@ -522,14 +893,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         voiceStyle = prefs.ttsVoiceStyle,
         muted = prefs.ttsMuted,
         onBargeIn = {
-          if (prefs.handsFreeAutoListen && !shouldMoveToBackground && _permissions.value.microphoneGranted) {
+          if (prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
             startVoiceCapture()
           }
         },
       )
 
       val buffer = StringBuilder()
-      var spokenOffset = 0
       try {
         geminiService
           .streamAssistantReply(
@@ -549,29 +919,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             buffer.clear()
             buffer.append(accumulated)
             _streamingReply.value = accumulated
-
-            // Speak each finished sentence immediately instead of buffering whole reply
-            var scanFrom = spokenOffset
-            while (scanFrom < accumulated.length) {
-              val nextBreak = findSentenceBoundary(accumulated, scanFrom)
-              if (nextBreak < 0) break
-              val sentence = accumulated.substring(spokenOffset, nextBreak + 1).trim()
-              if (sentence.isNotEmpty()) {
-                voiceController.enqueueStreamingSentence(sentence)
-              }
-              spokenOffset = nextBreak + 1
-              scanFrom = spokenOffset
-            }
           }
 
         val finalReply = buffer.toString().trim()
         if (finalReply.isNotEmpty()) {
-          if (spokenOffset < finalReply.length) {
-            val tail = finalReply.substring(spokenOffset).trim()
-            if (tail.isNotEmpty()) {
-              voiceController.enqueueStreamingSentence(tail)
-            }
-          }
           repository.addMessage(
             role = MessageRole.ASSISTANT,
             text = finalReply,
@@ -580,7 +931,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           voiceController.finishStreamingSpeech(fallbackFullText = finalReply) {
             if (shouldMoveToBackground && !launchedExternalActivity) {
               _moveToBackgroundSignal.tryEmit(Unit)
-            } else if (continueListening && handsFreeSessionActive && _permissions.value.microphoneGranted) {
+            }
+            if (continueListening && handsFreeSessionActive && _permissions.value.microphoneGranted) {
               startVoiceCapture()
             }
           }
@@ -616,22 +968,6 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         refreshDeviceStatus()
       }
     }
-  }
-
-  private fun findSentenceBoundary(text: String, startIndex: Int): Int {
-    val span = text.length - startIndex
-    for (i in startIndex until text.length) {
-      val ch = text[i]
-      val isStrongEnd = ch == '۔' || ch == '؟' || ch == '?' || ch == '!' || ch == '\n'
-      val isPeriodEnd =
-        ch == '.' &&
-          !(i > 0 && i + 1 < text.length && text[i - 1].isDigit() && text[i + 1].isDigit())
-      val isLongCommaPause = (ch == '،' || ch == ',') && (i - startIndex) >= 50
-      if ((isStrongEnd || isPeriodEnd || isLongCommaPause) && (i - startIndex >= 10 || span > 12)) {
-        return i
-      }
-    }
-    return -1
   }
 
   private fun executeRoutineInternal(routine: VoiceRoutine): Pair<String, String> {
@@ -817,25 +1153,79 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch { prefsRepository.updateTtsSettings(muted, speed, pitch, style) }
   }
 
+  fun saveElevenLabsSettings(
+    apiKey: String,
+    useCustomVoiceId: Boolean,
+    customVoiceId: String,
+    onResult: (Boolean, String) -> Unit,
+  ) {
+    val buildKey = CloudVoiceService.resolveDefaultBuildVoiceConfig().second
+    val effectiveKey =
+      CloudVoiceService.sanitizeConfiguredKey(apiKey).ifBlank {
+        CloudVoiceService.sanitizeConfiguredKey(preferences.value.customVoiceApiKey).ifBlank { buildKey }
+      }
+    val cleanVoiceId = customVoiceId.trim()
+    if (useCustomVoiceId && cleanVoiceId.isEmpty()) {
+      onResult(false, "Enter your custom ElevenLabs Voice ID or turn off the Custom Voice ID toggle.")
+      return
+    }
+    if (effectiveKey.isBlank()) {
+      onResult(false, "Please enter a valid ElevenLabs API key.")
+      return
+    }
+
+    val probeVoiceId = if (useCustomVoiceId) cleanVoiceId else CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID
+    viewModelScope.launch {
+      val result =
+        CloudVoiceService.verifyVoiceApiKey(
+          context = appContext,
+          provider = VoiceProvider.ELEVENLABS,
+          apiKey = effectiveKey,
+          customVoiceId = probeVoiceId,
+        )
+      if (result.isSuccess) {
+        prefsRepository.updateElevenLabsConfig(
+          apiKey = effectiveKey,
+          useCustomVoiceId = useCustomVoiceId,
+          customVoiceId = cleanVoiceId,
+        )
+        voiceController.updateCustomVoiceConfig(
+          provider = VoiceProvider.ELEVENLABS,
+          apiKey = effectiveKey,
+          customVoiceId = cleanVoiceId,
+          useCustomVoiceId = useCustomVoiceId,
+        )
+        voiceController.retryPrimaryVoice()
+        _voiceFallbackPrompt.value = null
+        val msg = result.getOrDefault("ElevenLabs voice activated (Voice ID: $probeVoiceId).")
+        _statusBanner.value = msg
+        onResult(true, msg)
+      } else {
+        val err = result.exceptionOrNull()?.localizedMessage ?: "ElevenLabs verification failed."
+        onResult(false, err)
+      }
+    }
+  }
+
   fun confirmCustomVoiceApiKey(
     provider: VoiceProvider,
     apiKey: String,
     customVoiceId: String = "",
     onResult: (Boolean, String) -> Unit,
   ) {
-    if (provider == VoiceProvider.LOCAL_DEFAULT) {
-      viewModelScope.launch {
-        prefsRepository.revertToLocalVoice()
-        voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
-        _statusBanner.value = "Audio engine switched to Local Device Voice."
-        onResult(true, "Local device voice is now active.")
-      }
+    if (provider == VoiceProvider.ELEVENLABS) {
+      saveElevenLabsSettings(
+        apiKey = apiKey,
+        useCustomVoiceId = customVoiceId.isNotBlank(),
+        customVoiceId = customVoiceId,
+        onResult = onResult,
+      )
       return
     }
-    val cleanKey = apiKey.trim()
+    val cleanKey = CloudVoiceService.sanitizeConfiguredKey(apiKey)
     val cleanVoiceId = customVoiceId.trim()
     if (cleanKey.isEmpty()) {
-      onResult(false, "Please enter a custom ${provider.label} API key first.")
+      onResult(false, "Please enter a valid ${provider.label} API key first.")
       return
     }
     viewModelScope.launch {
@@ -848,26 +1238,25 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         )
       if (result.isSuccess) {
         val msg = result.getOrDefault("${provider.label} voice activated.")
-        prefsRepository.updateCustomVoiceConfig(provider, cleanKey, cleanVoiceId)
-        voiceController.updateCustomVoiceConfig(provider, cleanKey, cleanVoiceId)
+        prefsRepository.updateCustomVoiceConfig(
+          provider = provider,
+          apiKey = cleanKey,
+          voiceId = cleanVoiceId,
+          useCustomVoiceId = cleanVoiceId.isNotBlank(),
+        )
+        voiceController.updateCustomVoiceConfig(
+          provider = provider,
+          apiKey = cleanKey,
+          customVoiceId = cleanVoiceId,
+          useCustomVoiceId = cleanVoiceId.isNotBlank(),
+        )
+        _voiceFallbackPrompt.value = null
         _statusBanner.value = msg
         onResult(true, msg)
       } else {
-        prefsRepository.revertToLocalVoice()
-        voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
-        val err =
-          result.exceptionOrNull()?.localizedMessage
-            ?: "Custom voice API key verification failed. Reverted to local voice."
-        onResult(false, "$err Reverted to default local voice.")
+        val err = result.exceptionOrNull()?.localizedMessage ?: "${provider.label} API key verification failed."
+        onResult(false, err)
       }
-    }
-  }
-
-  fun revertToLocalVoice() {
-    viewModelScope.launch {
-      prefsRepository.revertToLocalVoice()
-      voiceController.updateCustomVoiceConfig(VoiceProvider.LOCAL_DEFAULT, "", "")
-      _statusBanner.value = "Audio engine reverted to Local Device Voice."
     }
   }
 
@@ -916,19 +1305,10 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     viewModelScope.launch { prefsRepository.setWakePhraseEnabled(enabled) }
   }
 
-  fun activateLicenseKey(rawKey: String, onResult: (Boolean, String) -> Unit) {
-    val uid = preferences.value.deviceUid.ifBlank { LicenseManager.computeDeviceUid(appContext) }
-    when (val res = LicenseManager.verifyAndActivateKey(rawKey, uid)) {
-      is LicenseVerificationResult.Valid -> {
-        viewModelScope.launch {
-          prefsRepository.saveActivatedLicense(res.normalizedKey, res.durationLabel, res.expiresAtMs)
-          _aiError.value = null
-          onResult(true, "Activated ${res.durationLabel} license for $uid!")
-        }
-      }
-      is LicenseVerificationResult.Invalid -> {
-        onResult(false, res.reason)
-      }
+  fun updateWakePhrase(phrase: String) {
+    viewModelScope.launch {
+      prefsRepository.updateWakePhrase(phrase)
+      _statusBanner.value = "Wake phrase updated: \"${phrase.trim().ifBlank { "Hey AMY" }}\""
     }
   }
 
@@ -941,13 +1321,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
 
   fun dismissUpdateSheet() {
     val current = _appUpdateState.value
+    if (current is AppUpdateUiState.Updating) return
     val sheet =
       when (current) {
         is AppUpdateUiState.UpdateAvailable -> current.sheet
         is AppUpdateUiState.ReadyToInstall -> current.sheet
         else -> null
       }
-    if (current is AppUpdateUiState.Updating) return
     _appUpdateState.value = AppUpdateUiState.Idle
     if (sheet != null) {
       viewModelScope.launch {
@@ -979,12 +1359,168 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
+  private fun evaluateRemoteUpdate(
+    prefs: AssistantPreferences,
+    checked: com.example.data.UpdateCheckResult,
+    existingTriggers: Set<String>,
+  ): AvailableUpdateSummary? {
+    val pack = checked.packOutcome
+    val currentPackVersion = prefs.featurePackVersion
+    val pendingRoutines =
+      pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
+    val hasPackUpdate = pack.version > currentPackVersion || pendingRoutines.isNotEmpty()
+
+    val release = checked.latestRelease
+    val hasApkAsset = release != null && release.apkDownloadUrl.startsWith("https://")
+    val installedCode = readInstalledVersionCode()
+    val installedName = BuildConfig.VERSION_NAME
+    val releaseCode =
+      release?.let {
+        FeatureUpdateManager.extractBuildVersionCode(it.tagName, it.apkAssetName)
+      }
+    val releaseDisplayVer =
+      release?.let { FeatureUpdateManager.formatReleaseDisplayVersion(it.tagName, it.title) }
+    val isNewerRelease =
+      if (release == null || !hasApkAsset) {
+        false
+      } else if (releaseCode != null) {
+        releaseCode > installedCode
+      } else if (releaseDisplayVer != null &&
+        FeatureUpdateManager.parseSemanticVersionTuple(releaseDisplayVer) != null
+      ) {
+        FeatureUpdateManager.isVersionNewer(releaseDisplayVer, installedName) ||
+          (release.tagName != prefs.lastSeenReleaseTag && releaseDisplayVer != installedName)
+      } else {
+        release.tagName != prefs.lastSeenReleaseTag
+      }
+
+    val commit = checked.latestCommit
+    val build = checked.latestBuild
+    val hasPendingBuild =
+      !isNewerRelease &&
+        build != null &&
+        (build.status == "in_progress" || build.status == "queued")
+
+    if (!isNewerRelease && !hasPackUpdate && !hasPendingBuild) {
+      return null
+    }
+
+    val currentLabel =
+      when {
+        isNewerRelease -> installedName
+        hasPackUpdate -> "Pack v$currentPackVersion"
+        else -> installedName
+      }
+    val targetLabel =
+      when {
+        isNewerRelease -> releaseDisplayVer ?: release!!.tagName
+        hasPackUpdate -> "Pack v${pack.version}"
+        build != null -> "1.0.${build.runNumber}"
+        else -> commit?.shortSha ?: "Latest"
+      }
+    val sizeLabel =
+      when {
+        isNewerRelease && (release?.apkSizeBytes ?: 0L) > 0L ->
+          "%.1f MB".format(release!!.apkSizeBytes / (1024f * 1024f))
+        hasPackUpdate -> "Feature Pack v${pack.version}"
+        else -> ""
+      }
+    val bullets =
+      FeatureUpdateManager.buildChangelogBullets(
+        release = if (isNewerRelease) release else null,
+        pack = pack,
+        hasPackUpdate = hasPackUpdate,
+        commit = commit,
+        build = build,
+      )
+    val sheet =
+      UpdateSheetData(
+        currentVersionLabel = currentLabel,
+        targetVersionLabel = targetLabel,
+        changelogBullets = bullets,
+        sizeLabel = sizeLabel,
+        packUpdate = pack,
+        hasPackUpdate = hasPackUpdate,
+        latestRelease = if (isNewerRelease) release else null,
+        latestCommit = commit,
+        latestBuild = build,
+        repoSlug = prefs.githubRepoSlug,
+      )
+    return AvailableUpdateSummary(
+      sheet = sheet,
+      buildInProgress = hasPendingBuild,
+      buildRunNumber = build?.runNumber ?: 0,
+    )
+  }
+
+  private fun schedulePendingBuildPoll() {
+    if (updatePollingJob?.isActive == true) return
+    updatePollingJob =
+      viewModelScope.launch {
+        repeat(8) {
+          delay(18_000L)
+          val prefs = prefsRepository.preferences.first()
+          val outcome =
+            FeatureUpdateManager.checkForUpdates(
+              manifestUrl = prefs.remoteManifestUrl,
+              githubRepoSlug = prefs.githubRepoSlug,
+            )
+          if (outcome.isSuccess) {
+            val existingTriggers =
+              repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
+            val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers)
+            _availableUpdateSummary.value = summary
+            if (summary != null && !summary.buildInProgress) {
+              _statusBanner.value = "New AMY AI update v${summary.sheet.targetVersionLabel} is ready in Settings."
+              return@launch
+            }
+            if (summary == null || !summary.buildInProgress) {
+              return@launch
+            }
+          }
+        }
+      }
+  }
+
+  fun autoCheckForUpdatesIfNeeded(force: Boolean = false) {
+    val now = System.currentTimeMillis()
+    if (!force && now - lastAutoUpdateCheckMs < 10 * 60_000L) return
+    lastAutoUpdateCheckMs = now
+    viewModelScope.launch {
+      val prefs = prefsRepository.preferences.first()
+      val outcome =
+        FeatureUpdateManager.checkForUpdates(
+          manifestUrl = prefs.remoteManifestUrl,
+          githubRepoSlug = prefs.githubRepoSlug,
+        )
+      if (outcome.isSuccess) {
+        val existingTriggers =
+          repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
+        val summary = evaluateRemoteUpdate(prefs, outcome.getOrThrow(), existingTriggers)
+        _availableUpdateSummary.value = summary
+        if (summary != null && summary.buildInProgress) {
+          schedulePendingBuildPoll()
+        }
+      }
+    }
+  }
+
+  fun openAvailableUpdateSheet() {
+    val summary = _availableUpdateSummary.value
+    if (summary != null && !summary.buildInProgress) {
+      _appUpdateState.value = AppUpdateUiState.UpdateAvailable(summary.sheet)
+    } else {
+      checkForUpdates()
+    }
+  }
+
   fun checkForUpdates() {
     val currentState = _appUpdateState.value
     if (currentState is AppUpdateUiState.Checking || currentState is AppUpdateUiState.Updating) return
 
     viewModelScope.launch {
       _appUpdateState.value = AppUpdateUiState.Checking
+      lastAutoUpdateCheckMs = System.currentTimeMillis()
       val prefs = prefsRepository.preferences.first()
       val outcome =
         FeatureUpdateManager.checkForUpdates(
@@ -993,91 +1529,25 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
         )
       if (outcome.isSuccess) {
         val checked = outcome.getOrThrow()
-        val pack = checked.packOutcome
-        val currentPackVersion = prefs.featurePackVersion
-        val existingTriggers = repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
-        val pendingRoutines =
-          pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
-        val hasPackUpdate = pack.version > currentPackVersion || pendingRoutines.isNotEmpty()
+        val existingTriggers =
+          repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
+        val summary = evaluateRemoteUpdate(prefs, checked, existingTriggers)
+        _availableUpdateSummary.value = summary
 
-        val release = checked.latestRelease
-        val installedCode = readInstalledVersionCode()
-        val installedName = BuildConfig.VERSION_NAME
-        val releaseCode = release?.let { FeatureUpdateManager.extractBuildVersionCode(it.tagName) }
-        val releaseDisplayVer =
-          release?.let { FeatureUpdateManager.formatReleaseDisplayVersion(it.tagName, it.title) }
-        val isNewerRelease =
-          if (release == null) {
-            false
-          } else if (releaseCode != null) {
-            releaseCode > installedCode
-          } else if (releaseDisplayVer != null &&
-            FeatureUpdateManager.parseSemanticVersionTuple(releaseDisplayVer) != null
-          ) {
-            FeatureUpdateManager.isVersionNewer(releaseDisplayVer, installedName) ||
-              release.tagName != prefs.lastSeenReleaseTag
-          } else {
-            release.tagName != prefs.lastSeenReleaseTag
-          }
-
-        val commit = checked.latestCommit
-        val build = checked.latestBuild
-        val hasPendingBuild =
-          build != null && (build.status == "in_progress" || build.status == "queued")
-        val hasNewCommit =
-          commit != null &&
-            commit.sha != prefs.lastSeenCommitSha &&
-            (release == null || hasPendingBuild)
-
-        if (isNewerRelease || hasPackUpdate || hasNewCommit) {
-          val currentLabel =
-            when {
-              isNewerRelease -> installedName
-              hasPackUpdate -> "Pack v$currentPackVersion"
-              else -> installedName
-            }
-          val targetLabel =
-            when {
-              isNewerRelease -> releaseDisplayVer ?: release!!.tagName
-              hasPackUpdate -> "Pack v${pack.version}"
-              build != null -> "1.0.${build.runNumber}"
-              else -> commit!!.shortSha
-            }
-          val sizeLabel =
-            when {
-              isNewerRelease && (release?.apkSizeBytes ?: 0L) > 0L ->
-                "%.1f MB".format(release!!.apkSizeBytes / (1024f * 1024f))
-              hasPackUpdate -> "Feature Pack v${pack.version}"
-              else -> ""
-            }
-          val bullets =
-            FeatureUpdateManager.buildChangelogBullets(
-              release = if (isNewerRelease) release else null,
-              pack = pack,
-              hasPackUpdate = hasPackUpdate,
-              commit = commit,
-              build = build,
-            )
+        if (summary != null && !summary.buildInProgress) {
+          _appUpdateState.value = AppUpdateUiState.UpdateAvailable(summary.sheet)
+        } else if (summary != null && summary.buildInProgress) {
+          schedulePendingBuildPoll()
           _appUpdateState.value =
-            AppUpdateUiState.UpdateAvailable(
-              UpdateSheetData(
-                currentVersionLabel = currentLabel,
-                targetVersionLabel = targetLabel,
-                changelogBullets = bullets,
-                sizeLabel = sizeLabel,
-                packUpdate = pack,
-                hasPackUpdate = hasPackUpdate,
-                latestRelease = if (isNewerRelease) release else null,
-                latestCommit = commit,
-                latestBuild = build,
-                repoSlug = prefs.githubRepoSlug,
-              ),
+            AppUpdateUiState.UpToDate(
+              message = "Build #${summary.buildRunNumber} is currently compiling on GitHub Actions. Check again in a moment to download inside AMY AI.",
+              justInstalled = false,
             )
         } else {
           delay(280L)
           _appUpdateState.value =
             AppUpdateUiState.UpToDate(
-              message = "You are on the latest version (v$installedName · Pack v$currentPackVersion).",
+              message = "You are on the latest version (v${BuildConfig.VERSION_NAME} · Pack v${prefs.featurePackVersion}).",
               justInstalled = false,
             )
         }
@@ -1090,93 +1560,188 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
     }
   }
 
-  fun startUpdateSheetInstall() {
+  fun cancelApkDownload() {
+    apkDownloadJob?.cancel()
+    apkDownloadJob = null
     val current = _appUpdateState.value
-    val sheet = (current as? AppUpdateUiState.UpdateAvailable)?.sheet ?: return
-    viewModelScope.launch {
-      val prefs = prefsRepository.preferences.first()
-      val pack = sheet.packUpdate
-      val existingTriggers = repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
-      val pendingRoutines =
-        if (sheet.hasPackUpdate && pack != null) {
-          pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
-        } else {
-          emptyList()
-        }
+    if (current is AppUpdateUiState.Updating) {
+      _appUpdateState.value = AppUpdateUiState.UpdateAvailable(current.sheet)
+    }
+  }
 
-      var addedCount = 0
-      for (percent in 1..100) {
-        _appUpdateState.value = AppUpdateUiState.Updating(sheet = sheet, progress = percent)
-        if (percent == 70 && sheet.hasPackUpdate && pack != null) {
-          pendingRoutines.forEach { routine ->
-            repository.addRoutine(
-              name = routine.name,
-              triggerPhrase = routine.triggerPhrase,
-              stepsSummary = routine.stepsSummary,
-              commandType = routine.commandType,
-              targetValue = routine.targetValue,
-            )
-            addedCount++
+  fun startUpdateSheetInstall() {
+    val sheet =
+      when (val current = _appUpdateState.value) {
+        is AppUpdateUiState.UpdateAvailable -> current.sheet
+        else -> _availableUpdateSummary.value?.takeIf { !it.buildInProgress }?.sheet
+      } ?: return
+    apkDownloadJob?.cancel()
+    apkDownloadJob =
+      viewModelScope.launch {
+        try {
+          val prefs = prefsRepository.preferences.first()
+          val pack = sheet.packUpdate
+          if (sheet.hasPackUpdate && pack != null) {
+            val existingTriggers = repository.observeRoutines().first().map { it.triggerPhrase.lowercase() }.toSet()
+            val pendingRoutines =
+              pack.newRoutines.filter { it.triggerPhrase.lowercase() !in existingTriggers }
+            pendingRoutines.forEach { routine ->
+              repository.addRoutine(
+                name = routine.name,
+                triggerPhrase = routine.triggerPhrase,
+                stepsSummary = routine.stepsSummary,
+                commandType = routine.commandType,
+                targetValue = routine.targetValue,
+              )
+            }
+            prefsRepository.updateFeaturePack(prefs.remoteManifestUrl, pack.version, pack.releaseNotes)
+            _statusBanner.value = "Updated to Pack v${pack.version}"
           }
-          prefsRepository.updateFeaturePack(prefs.remoteManifestUrl, pack.version, pack.releaseNotes)
+
+          val apkUrl = sheet.latestRelease?.apkDownloadUrl.orEmpty()
+          if (apkUrl.startsWith("https://")) {
+            val release = sheet.latestRelease!!
+            _appUpdateState.value =
+              AppUpdateUiState.Updating(
+                sheet = sheet,
+                progress = 0,
+                downloadedBytes = 0L,
+                totalBytes = release.apkSizeBytes,
+                statusLabel = "Downloading update...",
+              )
+            val downloadedFile =
+              ApkUpdateManager.downloadApk(
+                context = appContext,
+                apkUrl = apkUrl,
+                fileName = release.apkAssetName.ifBlank { "amy-ai-${release.tagName}.apk" },
+                expectedSizeBytes = release.apkSizeBytes,
+              ) { downloaded, total, pct ->
+                _appUpdateState.value =
+                  AppUpdateUiState.Updating(
+                    sheet = sheet,
+                    progress = pct,
+                    downloadedBytes = downloaded,
+                    totalBytes = total,
+                    statusLabel = "Downloading update...",
+                  )
+              }
+
+            _appUpdateState.value =
+              AppUpdateUiState.Updating(
+                sheet = sheet,
+                progress = 100,
+                downloadedBytes = downloadedFile.length(),
+                totalBytes = downloadedFile.length(),
+                statusLabel = "Verifying package...",
+              )
+            val verification = ApkUpdateManager.verifyApk(appContext, downloadedFile, release.apkSha256)
+            if (!verification.valid) {
+              downloadedFile.delete()
+              _appUpdateState.value = AppUpdateUiState.Error(verification.statusMessage)
+              return@launch
+            }
+            _appUpdateState.value =
+              AppUpdateUiState.ReadyToInstall(
+                sheet = sheet,
+                verification = verification,
+                installerMessage = verification.statusMessage,
+              )
+          } else if (sheet.hasPackUpdate && pack != null) {
+            _availableUpdateSummary.value = null
+            _appUpdateState.value =
+              AppUpdateUiState.UpToDate(
+                message = "Updated to Pack v${pack.version}.",
+                justInstalled = true,
+              )
+          } else {
+            _appUpdateState.value =
+              AppUpdateUiState.Error("No downloadable APK asset found on this GitHub release yet.")
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (t: Throwable) {
+          Log.w(TAG, "Update download failed: ${t.message}")
+          _appUpdateState.value =
+            AppUpdateUiState.Error(t.localizedMessage ?: "Failed to download APK update.")
         }
-        delay(16L)
       }
-
-      sheet.latestCommit?.sha?.let { sha ->
-        if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
-      }
-
-      val externalUrl = resolveExternalUpdateUrl(sheet)
-      val hasExternalPackage = externalUrl != null && (sheet.latestRelease != null || !sheet.hasPackUpdate)
-      if (sheet.hasPackUpdate && pack != null) {
-        val suffix = if (addedCount > 0) " ($addedCount new routines)" else ""
-        _statusBanner.value = "Updated to Pack v${pack.version}$suffix"
-      }
-      _appUpdateState.value =
-        AppUpdateUiState.ReadyToInstall(
-          sheet = sheet,
-          hasExternalPackage = hasExternalPackage,
-        )
-    }
   }
 
-  fun completeReadyInstall(onOpenExternalUrl: (String) -> Unit) {
+  fun installDownloadedUpdate() {
     val current = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
-    val sheet = current.sheet
-    val externalUrl = resolveExternalUpdateUrl(sheet)
+    val verification = current.verification ?: return
     viewModelScope.launch {
-      sheet.latestRelease?.tagName?.let { tag ->
-        if (tag.isNotBlank()) prefsRepository.saveSeenReleaseTag(tag)
+      when (val launch = ApkUpdateManager.installVerifiedApk(appContext, verification.file)) {
+        is ApkInstallLaunchResult.NeedsUnknownSourcesPermission -> {
+          awaitingUnknownAppsPermission = true
+          _appUpdateState.value =
+            current.copy(
+              needsUnknownSourcesPermission = true,
+              installerMessage = "Allow installation permission in Settings to complete the update.",
+            )
+          Toast
+            .makeText(
+              appContext,
+              "Allow installation permission in Settings to complete the update",
+              Toast.LENGTH_LONG,
+            )
+            .show()
+          ApkUpdateManager.openUnknownAppSourcesSettings(appContext)
+        }
+        is ApkInstallLaunchResult.InstallerLaunched -> {
+          awaitingUnknownAppsPermission = false
+          current.sheet.latestRelease?.tagName?.let { tag ->
+            if (tag.isNotBlank()) prefsRepository.saveSeenReleaseTag(tag)
+          }
+          current.sheet.latestCommit?.sha?.let { sha ->
+            if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
+          }
+          _appUpdateState.value =
+            current.copy(
+              needsUnknownSourcesPermission = false,
+              installerMessage = "Starting Android installer for v${verification.versionName}…",
+            )
+        }
+        is ApkInstallLaunchResult.Error -> {
+          _appUpdateState.value = current.copy(installerMessage = launch.message)
+        }
       }
-      sheet.latestCommit?.sha?.let { sha ->
-        if (sha.isNotBlank()) prefsRepository.saveSeenCommitSha(sha)
-      }
-      if (current.hasExternalPackage && externalUrl != null) {
-        onOpenExternalUrl(externalUrl)
-      }
-      val versionLabel = sheet.targetVersionLabel
+    }
+  }
+
+  fun acknowledgePendingInstallConfirmation() {
+    ApkInstallReceiver.acknowledgePendingConfirmation()
+  }
+
+  fun refreshUnknownSourcesPermissionOnResume() {
+    if (!awaitingUnknownAppsPermission) return
+    val current = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+    if (ApkUpdateManager.canInstallPackages(appContext)) {
+      awaitingUnknownAppsPermission = false
       _appUpdateState.value =
-        AppUpdateUiState.UpToDate(
-          message =
-            if (current.hasExternalPackage) "Opened update package for v$versionLabel."
-            else "App updated to $versionLabel.",
-          justInstalled = true,
+        current.copy(
+          needsUnknownSourcesPermission = false,
+          installerMessage = "Permission enabled — tap Install New Version to update.",
         )
     }
   }
 
-  private fun resolveExternalUpdateUrl(sheet: UpdateSheetData): String? {
-    val release = sheet.latestRelease
-    if (release != null) {
-      val candidate = release.apkDownloadUrl.ifBlank { release.htmlUrl }
-      if (candidate.startsWith("https://")) return candidate
+  fun openUnknownSourcesPermission() {
+    awaitingUnknownAppsPermission = true
+    ApkUpdateManager.openUnknownAppSourcesSettings(appContext)
+  }
+
+  fun completeReadyInstall() {
+    val current = _appUpdateState.value as? AppUpdateUiState.ReadyToInstall ?: return
+    if (current.verification != null) {
+      installDownloadedUpdate()
+      return
     }
-    val buildUrl = sheet.latestBuild?.htmlUrl.orEmpty()
-    if (buildUrl.startsWith("https://")) return buildUrl
-    val commitUrl = sheet.latestCommit?.htmlUrl.orEmpty()
-    if (commitUrl.startsWith("https://")) return commitUrl
-    return if (sheet.repoSlug.isNotBlank()) "https://github.com/${sheet.repoSlug}/releases" else null
+    _appUpdateState.value =
+      AppUpdateUiState.UpToDate(
+        message = "App updated to ${current.sheet.targetVersionLabel}.",
+        justInstalled = true,
+      )
   }
 
   fun completeOnboarding(startGreeting: Boolean = true) {
@@ -1194,6 +1759,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    apkDownloadJob?.cancel()
+    updatePollingJob?.cancel()
     voiceController.release()
     super.onCleared()
   }

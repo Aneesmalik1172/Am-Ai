@@ -298,6 +298,199 @@ class GeminiAssistantService {
       }
     }.flowOn(Dispatchers.IO)
 
+  data class AgentPlanStepDecision(
+    val thought: String,
+    val planSteps: List<String>,
+    val actionType: String,
+    val target: String = "",
+    val textInput: String = "",
+    val ordinalIndex: Int = 0,
+    val submit: Boolean = false,
+    val confirmationSummary: String = "",
+    val spokenUpdate: String = "",
+  )
+
+  suspend fun planNextAgentStep(
+    userGoal: String,
+    installedAppsSummary: String,
+    screenSummary: String,
+    stepHistory: List<String>,
+    stepNumber: Int,
+    maxSteps: Int,
+    userApiKey: String,
+  ): AgentPlanStepDecision =
+    withContext(Dispatchers.IO) {
+      val cleanKey = userApiKey.trim()
+      require(cleanKey.isNotBlank()) {
+        "Add your AI API key in Settings so AMY can plan multi-step device actions."
+      }
+      val systemPrompt =
+        """
+        You are AMY AI's Android device automation planner for Mr AM.
+        Given the user's goal, installed apps, currently visible Android accessibility UI tree (with node indices like [#0], [#1]), and previous steps executed, choose the SINGLE NEXT STEP toward completing and verifying the task.
+        Follow this strict safety policy:
+        - NEVER confirm or execute irreversible/sensitive actions automatically: sending WhatsApp/SMS messages, placing phone calls, deleting files/accounts, uninstalling apps, changing security settings, or making purchases/payments. Instead return actionType = "REQUEST_CONFIRMATION" right before the final send/call/delete/pay click with a clear confirmationSummary.
+        - NEVER bypass lock screens, passwords, PINs, or biometric prompts. If a screen is protected, return actionType = "FAIL".
+        - Always verify on the next observation step that the action succeeded before returning COMPLETE.
+        Return ONLY valid JSON with these exact keys:
+        {
+          "thought": "brief reasoning",
+          "planSteps": ["step 1", "step 2", "..."],
+          "actionType": "OPEN_APP|OPEN_URL|TAP_NODE|TAP_ORDINAL|TYPE_TEXT|SCROLL|GLOBAL_NAV|COPY_TEXT|PASTE_TEXT|SYSTEM_ACTION|WAIT|REQUEST_CONFIRMATION|COMPLETE|FAIL",
+          "target": "app name, node index integer string like 12, query label, URL, or BACK/HOME/RECENTS/DOWN/UP/FLASHLIGHT_ON/FLASHLIGHT_OFF/WIFI/BLUETOOTH/LOCATION/BATTERY",
+          "textInput": "text to type when actionType is TYPE_TEXT",
+          "ordinalIndex": 0,
+          "submit": false,
+          "confirmationSummary": "clear action confirmation question when actionType is REQUEST_CONFIRMATION",
+          "spokenUpdate": "concise natural message for Mr AM when COMPLETE or FAIL"
+        }
+        """.trimIndent()
+
+      val historyBlock =
+        if (stepHistory.isEmpty()) "None yet." else stepHistory.joinToString("\n")
+      val userPrompt =
+        """
+        Step $stepNumber of $maxSteps
+        Goal: $userGoal
+        Installed Apps: $installedAppsSummary
+        History:
+        $historyBlock
+
+        Current Screen Observation:
+        $screenSummary
+        """.trimIndent()
+
+      val rawJson =
+        if (isOpenAiKey(cleanKey)) {
+          callOpenAiJson(cleanKey, systemPrompt, userPrompt)
+        } else {
+          callGeminiJson(cleanKey, systemPrompt, userPrompt)
+        }
+
+      parseAgentDecisionJson(rawJson)
+    }
+
+  private fun parseAgentDecisionJson(raw: String): AgentPlanStepDecision {
+    val cleaned =
+      raw
+        .trim()
+        .removePrefix("```json")
+        .removePrefix("```")
+        .removeSuffix("```")
+        .trim()
+    val obj = JSONObject(cleaned)
+    val planArr = obj.optJSONArray("planSteps")
+    val steps = mutableListOf<String>()
+    if (planArr != null) {
+      for (i in 0 until planArr.length()) {
+        val item = planArr.optString(i).trim()
+        if (item.isNotEmpty()) steps.add(item)
+      }
+    }
+    return AgentPlanStepDecision(
+      thought = obj.optString("thought").trim(),
+      planSteps = steps,
+      actionType = obj.optString("actionType", "FAIL").trim().uppercase(),
+      target = obj.optString("target").trim(),
+      textInput = obj.optString("textInput").trim(),
+      ordinalIndex = obj.optInt("ordinalIndex", 0).coerceAtLeast(0),
+      submit = obj.optBoolean("submit", false),
+      confirmationSummary = obj.optString("confirmationSummary").trim(),
+      spokenUpdate = obj.optString("spokenUpdate").trim(),
+    )
+  }
+
+  private fun callGeminiJson(apiKey: String, systemPrompt: String, prompt: String): String {
+    val modelName = cachedGeminiModel
+    val payload =
+      JSONObject()
+        .put(
+          "systemInstruction",
+          JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))),
+        )
+        .put(
+          "contents",
+          JSONArray().put(
+            JSONObject()
+              .put("role", "user")
+              .put("parts", JSONArray().put(JSONObject().put("text", prompt))),
+          ),
+        )
+        .put(
+          "generationConfig",
+          JSONObject().put("responseMimeType", "application/json"),
+        )
+    val url = "$GEMINI_BASE_URL/models/$modelName:generateContent"
+    val conn =
+      (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        connectTimeout = 15_000
+        readTimeout = 25_000
+        setRequestProperty("Content-Type", "application/json")
+        setRequestProperty("x-goog-api-key", apiKey)
+      }
+    try {
+      conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        val err = readStreamSafe(conn.errorStream)
+        throw IllegalStateException("Planner error (HTTP $code): ${err.take(180)}")
+      }
+      val body = readStreamSafe(conn.inputStream)
+      val root = JSONObject(body)
+      return root
+        .optJSONArray("candidates")
+        ?.optJSONObject(0)
+        ?.optJSONObject("content")
+        ?.optJSONArray("parts")
+        ?.optJSONObject(0)
+        ?.optString("text")
+        .orEmpty()
+    } finally {
+      conn.disconnect()
+    }
+  }
+
+  private fun callOpenAiJson(apiKey: String, systemPrompt: String, prompt: String): String {
+    val payload =
+      JSONObject()
+        .put("model", "gpt-4o-mini")
+        .put("response_format", JSONObject().put("type", "json_object"))
+        .put(
+          "messages",
+          JSONArray()
+            .put(JSONObject().put("role", "system").put("content", systemPrompt))
+            .put(JSONObject().put("role", "user").put("content", prompt)),
+        )
+    val conn =
+      (URL(OPENAI_CHAT_URL).openConnection() as HttpURLConnection).apply {
+        requestMethod = "POST"
+        doOutput = true
+        connectTimeout = 15_000
+        readTimeout = 25_000
+        setRequestProperty("Content-Type", "application/json")
+        setRequestProperty("Authorization", "Bearer $apiKey")
+      }
+    try {
+      conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+      val code = conn.responseCode
+      if (code !in 200..299) {
+        val err = readStreamSafe(conn.errorStream)
+        throw IllegalStateException("OpenAI planner error (HTTP $code): ${err.take(180)}")
+      }
+      val body = readStreamSafe(conn.inputStream)
+      return JSONObject(body)
+        .optJSONArray("choices")
+        ?.optJSONObject(0)
+        ?.optJSONObject("message")
+        ?.optString("content")
+        .orEmpty()
+    } finally {
+      conn.disconnect()
+    }
+  }
+
   private suspend fun streamWithAutoProvider(
     apiKey: String,
     systemPrompt: String,

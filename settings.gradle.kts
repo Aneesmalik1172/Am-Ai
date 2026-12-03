@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "AM AI"
+rootProject.name = "AMY AI"
 
 include(":app")

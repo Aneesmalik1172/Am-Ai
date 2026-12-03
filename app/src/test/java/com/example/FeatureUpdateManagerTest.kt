@@ -81,4 +81,36 @@ class FeatureUpdateManagerTest {
       bullets,
     )
   }
+
+  @Test
+  fun `extracts ci build versionCode from asset name fallback and filters metadata lines`() {
+    assertEquals(16L, FeatureUpdateManager.extractBuildVersionCode("v1.0.15", "Am-Ai-debug-build-15.apk"))
+
+    val release =
+      GitHubReleaseInfo(
+        tagName = "debug-apk-build-18-1",
+        title = "Debug APK Build #18",
+        notes =
+          "Automatically generated debug APK built by GitHub Actions.\n" +
+            "- APK SHA-256: abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n" +
+            "- Fixed voice update\n" +
+            "- Signing: Signed only with a temporary debug keystore",
+        htmlUrl = "https://github.com/Aneesmalik1172/Am-Ai/releases/tag/debug-apk-build-18-1",
+        apkDownloadUrl =
+          "https://github.com/Aneesmalik1172/Am-Ai/releases/download/debug-apk-build-18-1/Am-Ai-debug-build-18.apk",
+        apkAssetName = "Am-Ai-debug-build-18.apk",
+        apkSizeBytes = 15_000_000L,
+        apkSha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      )
+
+    val bullets =
+      FeatureUpdateManager.buildChangelogBullets(
+        release = release,
+        pack = null,
+        hasPackUpdate = false,
+        commit = null,
+        build = null,
+      )
+    assertEquals(listOf("Fixed voice update"), bullets)
+  }
 }

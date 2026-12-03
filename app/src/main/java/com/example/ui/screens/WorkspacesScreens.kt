@@ -320,7 +320,7 @@ fun WorkspaceHostScreen(
               IconButton(
                 onClick = {
                   val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                  cb.setPrimaryClip(ClipData.newPlainText("AM AI Workspace", output))
+                  cb.setPrimaryClip(ClipData.newPlainText("AMY AI Workspace", output))
                 },
               ) {
                 Icon(Icons.Filled.ContentCopy, contentDescription = "Copy output", tint = NeonCyan)

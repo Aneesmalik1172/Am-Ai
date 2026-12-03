@@ -159,21 +159,23 @@ enum class VoiceProvider(val label: String, val subtitle: String) {
 const val DEFAULT_GITHUB_REPO_SLUG = "Aneesmalik1172/Am-Ai"
 
 data class AssistantPreferences(
-  val userName: String = "Sir",
-  val assistantName: String = "AM",
+  val userName: String = "Mr AM",
+  val assistantName: String = "AMY",
   val mood: AssistantMood = AssistantMood.ASSISTANT,
   val voiceLanguage: VoiceLanguage = VoiceLanguage.URDU,
   val ttsMuted: Boolean = false,
   val ttsSpeed: Float = 1.0f,
   val ttsPitch: Float = 1.0f,
   val ttsVoiceStyle: TtsVoiceStyle = TtsVoiceStyle.FEMALE_BALANCED,
-  val voiceProvider: VoiceProvider = VoiceProvider.LOCAL_DEFAULT,
+  val voiceProvider: VoiceProvider = VoiceProvider.ELEVENLABS,
   val customVoiceApiKey: String = "",
+  val useCustomVoiceId: Boolean = false,
   val customVoiceId: String = "",
   val handsFreeAutoListen: Boolean = true,
   val backgroundServiceEnabled: Boolean = false,
   val floatingOverlayEnabled: Boolean = false,
   val wakePhraseEnabled: Boolean = true,
+  val wakePhrase: String = "Hey AMY",
   val onboardingCompleted: Boolean = false,
   val userApiKey: String = "",
   val deviceUid: String = "",
@@ -183,7 +185,7 @@ data class AssistantPreferences(
   val licenseExpiresAtMs: Long = 0L,
   val remoteManifestUrl: String = "",
   val featurePackVersion: Int = 1,
-  val featurePackNotes: String = "Core Urdu Voice, 22 AI Moods & Full Device Control",
+  val featurePackNotes: String = "AMY AI Personal Agent, ElevenLabs Voice & Universal Device Control",
   val githubRepoSlug: String = DEFAULT_GITHUB_REPO_SLUG,
   val lastSeenReleaseTag: String = "",
   val lastSeenCommitSha: String = "",
@@ -202,11 +204,13 @@ class PreferencesRepository(private val context: Context) {
   private val ttsVoiceStyleKey = stringPreferencesKey("tts_voice_style")
   private val voiceProviderKey = stringPreferencesKey("voice_provider")
   private val customVoiceApiKeyPref = stringPreferencesKey("custom_voice_api_key")
+  private val useCustomVoiceIdKey = booleanPreferencesKey("use_custom_voice_id")
   private val customVoiceIdKey = stringPreferencesKey("custom_voice_id")
   private val handsFreeKey = booleanPreferencesKey("hands_free_auto_listen")
   private val bgServiceKey = booleanPreferencesKey("bg_service_enabled")
   private val overlayKey = booleanPreferencesKey("floating_overlay_enabled")
   private val wakePhraseKey = booleanPreferencesKey("wake_phrase_enabled")
+  private val wakePhraseTextKey = stringPreferencesKey("wake_phrase_text")
   private val onboardingKey = booleanPreferencesKey("onboarding_completed")
   private val userApiKeyPref = stringPreferencesKey("user_api_key")
   private val deviceUidKey = stringPreferencesKey("device_uid")
@@ -231,19 +235,25 @@ class PreferencesRepository(private val context: Context) {
       .map { prefs ->
         val buildVoice = CloudVoiceService.resolveDefaultBuildVoiceConfig()
         val savedProviderRaw = prefs[voiceProviderKey]
-        val savedKey = prefs[customVoiceApiKeyPref]?.trim().orEmpty()
+        val savedKey = CloudVoiceService.sanitizeConfiguredKey(prefs[customVoiceApiKeyPref])
+        val parsedSavedProvider = enumValues<VoiceProvider>().firstOrNull { it.name == savedProviderRaw }
         val resolvedProvider =
-          enumValues<VoiceProvider>().firstOrNull { it.name == savedProviderRaw }
-            ?: buildVoice.first
+          when {
+            parsedSavedProvider == null || parsedSavedProvider == VoiceProvider.LOCAL_DEFAULT ->
+              VoiceProvider.ELEVENLABS
+            else -> parsedSavedProvider
+          }
         val resolvedVoiceKey =
           when {
             savedKey.isNotBlank() -> savedKey
-            resolvedProvider == buildVoice.first -> buildVoice.second
+            resolvedProvider == VoiceProvider.ELEVENLABS -> buildVoice.second
             else -> ""
           }
+        val rawUserName = prefs[userNameKey]?.trim().orEmpty()
+        val rawAssistantName = prefs[assistantNameKey]?.trim().orEmpty()
         AssistantPreferences(
-          userName = prefs[userNameKey]?.takeIf { it.isNotBlank() } ?: "Sir",
-          assistantName = prefs[assistantNameKey]?.takeIf { it.isNotBlank() } ?: "AM",
+          userName = if (rawUserName.isBlank() || rawUserName == "Sir") "Mr AM" else rawUserName,
+          assistantName = if (rawAssistantName.isBlank() || rawAssistantName == "AM") "AMY" else rawAssistantName,
           mood = enumValues<AssistantMood>().firstOrNull { it.name == prefs[moodKey] } ?: AssistantMood.ASSISTANT,
           voiceLanguage =
             enumValues<VoiceLanguage>().firstOrNull { it.name == prefs[voiceLangKey] }
@@ -256,29 +266,31 @@ class PreferencesRepository(private val context: Context) {
               ?: TtsVoiceStyle.FEMALE_BALANCED,
           voiceProvider = resolvedProvider,
           customVoiceApiKey = resolvedVoiceKey,
+          useCustomVoiceId = prefs[useCustomVoiceIdKey] ?: false,
           customVoiceId = prefs[customVoiceIdKey] ?: "",
-        handsFreeAutoListen = prefs[handsFreeKey] ?: true,
-        backgroundServiceEnabled = prefs[bgServiceKey] ?: false,
-        floatingOverlayEnabled = prefs[overlayKey] ?: false,
-        wakePhraseEnabled = prefs[wakePhraseKey] ?: true,
-        onboardingCompleted = prefs[onboardingKey] ?: false,
-        userApiKey = prefs[userApiKeyPref] ?: "",
-        deviceUid = prefs[deviceUidKey] ?: "",
-        trialStartedAtMs = prefs[trialStartedKey] ?: 0L,
-        activatedLicenseKey = prefs[licenseKey] ?: "",
-        licenseDurationLabel = prefs[licenseDurationKey] ?: "",
-        licenseExpiresAtMs = prefs[licenseExpiresKey] ?: 0L,
-        remoteManifestUrl = prefs[remoteManifestKey] ?: "",
-        featurePackVersion = prefs[featurePackVersionKey] ?: 1,
-        featurePackNotes =
-          prefs[featurePackNotesKey] ?: "Core Urdu Voice, 22 AI Moods & Full Device Control",
-        githubRepoSlug = prefs[githubRepoSlugKey]?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_REPO_SLUG,
-        lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
-        lastSeenCommitSha = prefs[lastSeenCommitShaKey] ?: "",
-        dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,
-        dismissedReleaseTag = prefs[dismissedReleaseTagKey] ?: "",
-      )
-    }
+          handsFreeAutoListen = prefs[handsFreeKey] ?: true,
+          backgroundServiceEnabled = prefs[bgServiceKey] ?: false,
+          floatingOverlayEnabled = prefs[overlayKey] ?: false,
+          wakePhraseEnabled = prefs[wakePhraseKey] ?: true,
+          wakePhrase = prefs[wakePhraseTextKey]?.takeIf { it.isNotBlank() } ?: "Hey AMY",
+          onboardingCompleted = prefs[onboardingKey] ?: false,
+          userApiKey = prefs[userApiKeyPref] ?: "",
+          deviceUid = prefs[deviceUidKey] ?: "",
+          trialStartedAtMs = prefs[trialStartedKey] ?: 0L,
+          activatedLicenseKey = prefs[licenseKey] ?: "",
+          licenseDurationLabel = prefs[licenseDurationKey] ?: "",
+          licenseExpiresAtMs = prefs[licenseExpiresKey] ?: 0L,
+          remoteManifestUrl = prefs[remoteManifestKey] ?: "",
+          featurePackVersion = prefs[featurePackVersionKey] ?: 1,
+          featurePackNotes =
+            prefs[featurePackNotesKey] ?: "AMY AI Personal Agent, ElevenLabs Voice & Universal Device Control",
+          githubRepoSlug = prefs[githubRepoSlugKey]?.takeIf { it.isNotBlank() } ?: DEFAULT_GITHUB_REPO_SLUG,
+          lastSeenReleaseTag = prefs[lastSeenReleaseTagKey] ?: "",
+          lastSeenCommitSha = prefs[lastSeenCommitShaKey] ?: "",
+          dismissedPackVersion = prefs[dismissedPackVersionKey] ?: 0,
+          dismissedReleaseTag = prefs[dismissedReleaseTagKey] ?: "",
+        )
+      }
 
   suspend fun ensureDeviceUidAndTrial(uid: String, nowMs: Long) {
     context.applicationContext.amaiDataStore.edit { prefs ->
@@ -293,8 +305,8 @@ class PreferencesRepository(private val context: Context) {
 
   suspend fun updateIdentity(userName: String, assistantName: String) {
     context.applicationContext.amaiDataStore.edit { prefs ->
-      prefs[userNameKey] = userName.trim().ifEmpty { "Sir" }
-      prefs[assistantNameKey] = assistantName.trim().ifEmpty { "AM" }
+      prefs[userNameKey] = userName.trim().ifEmpty { "Mr AM" }
+      prefs[assistantNameKey] = assistantName.trim().ifEmpty { "AMY" }
     }
   }
 
@@ -334,11 +346,26 @@ class PreferencesRepository(private val context: Context) {
     provider: VoiceProvider,
     apiKey: String,
     voiceId: String = "",
+    useCustomVoiceId: Boolean = voiceId.isNotBlank(),
   ) {
     context.applicationContext.amaiDataStore.edit { prefs ->
       prefs[voiceProviderKey] = provider.name
-      prefs[customVoiceApiKeyPref] = apiKey.trim()
+      prefs[customVoiceApiKeyPref] = CloudVoiceService.sanitizeConfiguredKey(apiKey)
       prefs[customVoiceIdKey] = voiceId.trim()
+      prefs[useCustomVoiceIdKey] = useCustomVoiceId
+    }
+  }
+
+  suspend fun updateElevenLabsConfig(
+    apiKey: String,
+    useCustomVoiceId: Boolean,
+    customVoiceId: String,
+  ) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[voiceProviderKey] = VoiceProvider.ELEVENLABS.name
+      prefs[customVoiceApiKeyPref] = CloudVoiceService.sanitizeConfiguredKey(apiKey)
+      prefs[useCustomVoiceIdKey] = useCustomVoiceId
+      prefs[customVoiceIdKey] = customVoiceId.trim()
     }
   }
 
@@ -362,6 +389,12 @@ class PreferencesRepository(private val context: Context) {
 
   suspend fun setWakePhraseEnabled(enabled: Boolean) {
     context.applicationContext.amaiDataStore.edit { prefs -> prefs[wakePhraseKey] = enabled }
+  }
+
+  suspend fun updateWakePhrase(phrase: String) {
+    context.applicationContext.amaiDataStore.edit { prefs ->
+      prefs[wakePhraseTextKey] = phrase.trim().ifBlank { "Hey AMY" }
+    }
   }
 
   suspend fun setOnboardingCompleted(completed: Boolean) {

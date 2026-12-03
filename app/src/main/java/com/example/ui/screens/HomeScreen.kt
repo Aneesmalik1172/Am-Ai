@@ -29,21 +29,29 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatteryStd
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.WbSunny
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -56,6 +64,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -68,7 +77,10 @@ import com.example.data.AssistantMood
 import com.example.data.AssistantPreferences
 import com.example.data.BatteryStatus
 import com.example.data.VoiceLanguage
+import com.example.domain.AgentTaskState
 import com.example.ui.components.AmAiOrbVisualizer
+import com.example.ui.theme.AmberTrial
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.EmeraldAccent
 import com.example.ui.theme.NeonCyan
@@ -100,6 +112,15 @@ fun HomeScreen(
   onSelectLanguage: (VoiceLanguage) -> Unit,
   onNavigateToRoutines: () -> Unit,
   onNavigateToStudy: () -> Unit,
+  agentTaskState: AgentTaskState = AgentTaskState(),
+  voiceFallbackPrompt: String? = null,
+  onConfirmPendingAction: () -> Unit = {},
+  onCancelPendingAction: () -> Unit = {},
+  onStopAgentTask: () -> Unit = {},
+  onApproveDeviceVoice: () -> Unit = {},
+  onRetryElevenLabs: () -> Unit = {},
+  onOpenVoiceSettings: () -> Unit = {},
+  onDismissFallbackPrompt: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var commandInput by remember { mutableStateOf("") }
@@ -160,8 +181,9 @@ fun HomeScreen(
           Text(
             text =
               when {
+                agentTaskState.isRunning -> "Running Step ${agentTaskState.currentStepNumber}/${agentTaskState.maxSteps}"
                 isListening -> "${preferences.assistantName} is listening…"
-                isSpeaking -> "${preferences.assistantName} is speaking…"
+                isSpeaking -> "${preferences.assistantName} is speaking (ElevenLabs)…"
                 isGenerating -> "${preferences.assistantName} is thinking…"
                 preferences.handsFreeAutoListen -> "${preferences.assistantName} · Hands-Free (${preferences.voiceLanguage.label})"
                 else -> "${preferences.assistantName} is ready · ${preferences.voiceLanguage.label}"
@@ -202,6 +224,177 @@ fun HomeScreen(
             Text(
               text = if (batteryStatus.charging) "Charging" else "Battery",
               style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
+
+    if (!voiceFallbackPrompt.isNullOrBlank()) {
+      Spacer(modifier = Modifier.height(10.dp))
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(1.dp, AmberTrial.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth().testTag("elevenlabs_unavailable_card"),
+      ) {
+        Column(
+          modifier = Modifier.padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+              Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = AmberTrial, modifier = Modifier.size(18.dp))
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = "ElevenLabs Voice Unavailable",
+                style = MaterialTheme.typography.titleSmall,
+                color = AmberTrial,
+                fontWeight = FontWeight.Bold,
+              )
+            }
+            IconButton(
+              onClick = onDismissFallbackPrompt,
+              modifier = Modifier.size(32.dp),
+            ) {
+              Icon(Icons.Filled.Close, contentDescription = "Dismiss prompt", tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(16.dp))
+            }
+          }
+          Text(
+            text = voiceFallbackPrompt,
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.White.copy(alpha = 0.9f),
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+              onClick = onRetryElevenLabs,
+              colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+              modifier = Modifier.weight(1f).testTag("elevenlabs_retry_button"),
+            ) {
+              Text("Retry", fontSize = 12.sp)
+            }
+            OutlinedButton(
+              onClick = onOpenVoiceSettings,
+              border = BorderStroke(1.dp, SkyCyan),
+              modifier = Modifier.weight(1f).testTag("elevenlabs_settings_button"),
+            ) {
+              Text("Settings", color = SkyCyan, fontSize = 12.sp)
+            }
+          }
+          OutlinedButton(
+            onClick = onApproveDeviceVoice,
+            border = BorderStroke(1.dp, AmberTrial.copy(alpha = 0.7f)),
+            modifier = Modifier.fillMaxWidth().testTag("approve_device_voice_button"),
+          ) {
+            Text("Use Temporary Device Voice Until Restored", color = AmberTrial, fontSize = 12.sp)
+          }
+        }
+      }
+    }
+
+    val pendingConfirm = agentTaskState.pendingConfirmation
+    if (pendingConfirm != null) {
+      Spacer(modifier = Modifier.height(10.dp))
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurfaceElevated,
+        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.75f)),
+        modifier = Modifier.fillMaxWidth().testTag("safety_confirmation_card"),
+      ) {
+        Column(
+          modifier = Modifier.padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Filled.Shield, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = pendingConfirm.title,
+              style = MaterialTheme.typography.titleSmall,
+              color = NeonCyan,
+              fontWeight = FontWeight.Bold,
+            )
+          }
+          Text(
+            text = pendingConfirm.summary,
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color.White,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+              onClick = onCancelPendingAction,
+              border = BorderStroke(1.dp, CrimsonAlert),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("safety_cancel_button"),
+            ) {
+              Text("Cancel", color = CrimsonAlert, fontWeight = FontWeight.SemiBold)
+            }
+            Button(
+              onClick = onConfirmPendingAction,
+              colors = ButtonDefaults.buttonColors(containerColor = EmeraldAccent),
+              modifier = Modifier.weight(1f).height(48.dp).testTag("safety_confirm_button"),
+            ) {
+              Text("Confirm & Run", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+          }
+        }
+      }
+    }
+
+    if (agentTaskState.isRunning) {
+      Spacer(modifier = Modifier.height(10.dp))
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = ObsidianSurface,
+        border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.7f)),
+        modifier = Modifier.fillMaxWidth().testTag("agent_task_card"),
+      ) {
+        Column(
+          modifier = Modifier.padding(14.dp),
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "AUTONOMOUS TASK · STEP ${agentTaskState.currentStepNumber}/${agentTaskState.maxSteps}",
+              style = MaterialTheme.typography.labelSmall,
+              color = SkyCyan,
+              fontWeight = FontWeight.Bold,
+            )
+            TextButton(
+              onClick = onStopAgentTask,
+              modifier = Modifier.testTag("agent_task_stop_button"),
+            ) {
+              Text("Stop", color = CrimsonAlert, fontWeight = FontWeight.Bold)
+            }
+          }
+          Text(
+            text = agentTaskState.goal,
+            style = MaterialTheme.typography.titleSmall,
+            color = Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+          LinearProgressIndicator(
+            progress = {
+              (agentTaskState.currentStepNumber.toFloat() / agentTaskState.maxSteps.coerceAtLeast(1).toFloat())
+                .coerceIn(0.08f, 1f)
+            },
+            color = NeonCyan,
+            trackColor = ObsidianBg,
+            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(50)),
+          )
+          if (agentTaskState.statusMessage.isNotBlank()) {
+            Text(
+              text = agentTaskState.statusMessage,
+              style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
@@ -250,7 +443,7 @@ fun HomeScreen(
       assistantName = preferences.assistantName,
       isListening = isListening,
       isSpeaking = isSpeaking,
-      isThinking = isGenerating,
+      isThinking = isGenerating || agentTaskState.isRunning,
       amplitude = voiceAmplitude,
       onOrbTap = onOrbTap,
       modifier = Modifier.testTag("home_ai_orb"),
@@ -293,6 +486,12 @@ fun HomeScreen(
         testTag = "chip_open_whatsapp",
       )
       QuickActionPill(
+        icon = Icons.Filled.CameraAlt,
+        label = "Camera",
+        onClick = { onQuickCommand("Open camera") },
+        testTag = "chip_open_camera",
+      )
+      QuickActionPill(
         icon = Icons.Filled.Search,
         label = "Google Search",
         onClick = { onQuickCommand("Google open karke latest AI news search karo") },
@@ -331,7 +530,6 @@ fun HomeScreen(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      // Card 1: Today
       Surface(
         shape = RoundedCornerShape(16.dp),
         color = ObsidianSurface,
@@ -366,7 +564,6 @@ fun HomeScreen(
         }
       }
 
-      // Card 2: Voice Language
       Box(modifier = Modifier.weight(1f)) {
         Surface(
           shape = RoundedCornerShape(16.dp),
@@ -434,7 +631,6 @@ fun HomeScreen(
         }
       }
 
-      // Card 3: Mood Persona (22+ AI Moods, Default = Assistant)
       Surface(
         shape = RoundedCornerShape(16.dp),
         color = ObsidianSurface,
@@ -526,7 +722,7 @@ fun HomeScreen(
         Surface(
           shape = CircleShape,
           color = ElectricBlue,
-          modifier = Modifier.size(42.dp),
+          modifier = Modifier.size(48.dp),
         ) {
           IconButton(
             onClick = {
@@ -638,7 +834,7 @@ private fun QuickActionPill(
     shape = RoundedCornerShape(50),
     color = ObsidianSurface,
     border = BorderStroke(1.dp, ObsidianOutline),
-    modifier = Modifier.height(44.dp).clickable(onClick = onClick).testTag(testTag),
+    modifier = Modifier.height(48.dp).clickable(onClick = onClick).testTag(testTag),
   ) {
     Row(
       modifier = Modifier.padding(horizontal = 16.dp),

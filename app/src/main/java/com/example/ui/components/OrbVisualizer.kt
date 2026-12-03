@@ -68,7 +68,7 @@ fun AmAiBrandBadge(
   ) {
     Image(
       painter = painterResource(id = R.drawable.ic_amai_fg),
-      contentDescription = "AM AI emblem",
+      contentDescription = "AMY AI emblem",
       contentScale = ContentScale.Crop,
       modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)),
     )
@@ -127,7 +127,7 @@ fun AmAiOrbVisualizer(
     when {
       isListening -> "LISTENING TO YOUR VOICE"
       isSpeaking -> "SPEAKING RESPONSE"
-      isThinking -> "THINKING WITH GEMINI"
+      isThinking -> "WORKING ON TASK"
       else -> "HOW CAN I HELP YOU?"
     }
 

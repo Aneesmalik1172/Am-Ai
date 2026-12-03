@@ -3,11 +3,7 @@ package com.example.ui
 import android.Manifest
 import android.app.Activity
 import android.app.Application
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
-import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -40,11 +36,8 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CenterFocusStrong
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Mic
@@ -54,7 +47,6 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Storefront
-import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
@@ -70,9 +62,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -104,6 +93,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.service.ApkInstallEvent
 import com.example.service.CapturedNotification
 import com.example.ui.components.AmAiBrandBadge
 import com.example.ui.screens.ChatScreen
@@ -115,12 +105,10 @@ import com.example.ui.screens.ScanScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.WorkspaceHostScreen
 import com.example.ui.screens.WorkspaceMode
-import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberTrial
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.EmeraldAccent
-import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.NeonPurple
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
@@ -132,7 +120,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 enum class AppDestination(val title: String) {
-  HOME("AM AI"),
+  HOME("AMY AI"),
   SCAN("Visual Scan"),
   MEMORIES("Memories"),
   CHAT("Chat"),
@@ -161,7 +149,6 @@ fun AmAiApp(
     )
 
   val prefs by vm.preferences.collectAsStateWithLifecycle()
-  val licenseStatus by vm.licenseStatus.collectAsStateWithLifecycle()
   val messages by vm.messages.collectAsStateWithLifecycle()
   val memories by vm.memories.collectAsStateWithLifecycle()
   val routines by vm.routines.collectAsStateWithLifecycle()
@@ -171,6 +158,8 @@ fun AmAiApp(
   val voiceAmplitude by vm.voiceAmplitude.collectAsStateWithLifecycle()
   val usingGoogleTts by vm.usingGoogleTts.collectAsStateWithLifecycle()
   val voiceEngineStatus by vm.voiceEngineStatus.collectAsStateWithLifecycle()
+  val agentTaskState by vm.agentTaskState.collectAsStateWithLifecycle()
+  val voiceFallbackPrompt by vm.voiceFallbackPrompt.collectAsStateWithLifecycle()
   val partialTranscript by vm.partialTranscript.collectAsStateWithLifecycle()
   val capturedNotifications by vm.capturedNotifications.collectAsStateWithLifecycle()
   val streamingReply by vm.streamingReply.collectAsStateWithLifecycle()
@@ -185,6 +174,8 @@ fun AmAiApp(
   val workspaceLoading by vm.workspaceLoading.collectAsStateWithLifecycle()
   val workspaceError by vm.workspaceError.collectAsStateWithLifecycle()
   val appUpdateState by vm.appUpdateState.collectAsStateWithLifecycle()
+  val availableUpdateSummary by vm.availableUpdateSummary.collectAsStateWithLifecycle()
+  val apkInstallEvents by vm.apkInstallEvents.collectAsStateWithLifecycle()
   val lifecycleOwner = LocalLifecycleOwner.current
 
   val micPermissionLauncher =
@@ -215,6 +206,16 @@ fun AmAiApp(
     if (prefs.onboardingCompleted) {
       delay(260L)
       vm.triggerAutoStartGreetingIfNeeded()
+      vm.autoCheckForUpdatesIfNeeded()
+    }
+  }
+
+  LaunchedEffect(apkInstallEvents) {
+    val pending = apkInstallEvents as? ApkInstallEvent.PendingUserConfirmation ?: return@LaunchedEffect
+    val confirmIntent = pending.confirmIntent
+    vm.acknowledgePendingInstallConfirmation()
+    if (confirmIntent != null) {
+      runCatching { context.startActivity(confirmIntent) }
     }
   }
 
@@ -229,10 +230,12 @@ fun AmAiApp(
       preferences = prefs,
       permissions = permissions,
       isSpeaking = isSpeaking,
+      voiceEngineStatus = voiceEngineStatus,
       onSpeakGuide = vm::speakGuideText,
       onStopSpeaking = vm::stopSpeaking,
       onSaveIdentity = vm::updateIdentity,
       onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
+      onSaveElevenLabsSettings = vm::saveElevenLabsSettings,
       onRefreshPermissions = vm::refreshDeviceStatus,
       onEnableBackgroundService = vm::setBackgroundServiceEnabled,
       onFinishOnboarding = { vm.completeOnboarding(startGreeting = false) },
@@ -242,14 +245,16 @@ fun AmAiApp(
 
   var currentDest by rememberSaveable { mutableStateOf(AppDestination.HOME) }
   var showNotifDialog by remember { mutableStateOf(false) }
-  var showActivateDialog by remember { mutableStateOf(false) }
   val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
 
   DisposableEffect(lifecycleOwner, currentDest) {
     val observer =
       LifecycleEventObserver { _, event ->
-        if (event == Lifecycle.Event.ON_RESUME && currentDest == AppDestination.HOME) {
-          vm.resumeHandsFreeIfNeeded()
+        if (event == Lifecycle.Event.ON_RESUME) {
+          vm.refreshUnknownSourcesPermissionOnResume()
+          if (currentDest == AppDestination.HOME) {
+            vm.resumeHandsFreeIfNeeded()
+          }
         }
       }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -286,11 +291,11 @@ fun AmAiApp(
             AmAiBrandBadge(size = 44.dp)
             Spacer(modifier = Modifier.width(12.dp))
             Column {
-              Text("AM AI", style = MaterialTheme.typography.titleLarge, color = Color.White, fontWeight = FontWeight.Bold)
+              Text("AMY AI", style = MaterialTheme.typography.titleLarge, color = Color.White, fontWeight = FontWeight.Bold)
               Text(
-                licenseStatus.badgeText,
+                "Personal AI Agent · ${prefs.userName}",
                 style = MaterialTheme.typography.bodySmall,
-                color = if (licenseStatus.isLicensedActive) EmeraldAccent else AmberTrial,
+                color = EmeraldAccent,
               )
             }
           }
@@ -347,6 +352,21 @@ fun AmAiApp(
               Icon(Icons.Filled.Settings, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(20.dp))
               Spacer(modifier = Modifier.width(12.dp))
               Text("Settings", style = MaterialTheme.typography.titleSmall, color = Color.White, modifier = Modifier.weight(1f))
+              if (availableUpdateSummary != null && !availableUpdateSummary!!.buildInProgress) {
+                Surface(
+                  shape = RoundedCornerShape(8.dp),
+                  color = ElectricBlue,
+                  modifier = Modifier.padding(end = 8.dp),
+                ) {
+                  Text(
+                    text = "UPDATE",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
               Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(16.dp))
             }
           }
@@ -417,41 +437,6 @@ fun AmAiApp(
               )
             },
           )
-
-          if (!licenseStatus.isLicensedActive && currentDest == AppDestination.HOME) {
-            val isExpired = !licenseStatus.isTrialActive
-            Surface(
-              shape = RoundedCornerShape(50),
-              color = if (isExpired) CrimsonAlert.copy(alpha = 0.18f) else AmberContainer,
-              border = BorderStroke(1.dp, if (isExpired) CrimsonAlert else AmberTrial.copy(alpha = 0.65f)),
-              modifier =
-                Modifier
-                  .fillMaxWidth()
-                  .padding(horizontal = 16.dp, vertical = 4.dp)
-                  .clickable { showActivateDialog = true }
-                  .testTag("trial_activation_banner"),
-            ) {
-              Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-              ) {
-                Icon(
-                  imageVector = Icons.Filled.Key,
-                  contentDescription = null,
-                  tint = if (isExpired) CrimsonAlert else AmberTrial,
-                  modifier = Modifier.size(14.dp),
-                )
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                  text = licenseStatus.bannerText,
-                  style = MaterialTheme.typography.labelMedium,
-                  color = if (isExpired) CrimsonAlert else AmberTrial,
-                  fontWeight = FontWeight.SemiBold,
-                )
-              }
-            }
-          }
         }
       },
       bottomBar = {
@@ -484,6 +469,15 @@ fun AmAiApp(
               onSelectLanguage = vm::updateVoiceLanguage,
               onNavigateToRoutines = { navigateTo(AppDestination.ROUTINES) },
               onNavigateToStudy = { navigateTo(AppDestination.STUDY) },
+              agentTaskState = agentTaskState,
+              voiceFallbackPrompt = voiceFallbackPrompt,
+              onConfirmPendingAction = vm::confirmPendingAction,
+              onCancelPendingAction = vm::cancelPendingAction,
+              onStopAgentTask = vm::stopAgentTask,
+              onApproveDeviceVoice = vm::approveTemporaryDeviceVoice,
+              onRetryElevenLabs = vm::retryElevenLabsVoice,
+              onOpenVoiceSettings = { navigateTo(AppDestination.SETTINGS) },
+              onDismissFallbackPrompt = vm::dismissVoiceFallbackPrompt,
             )
 
           AppDestination.CHAT ->
@@ -587,14 +581,16 @@ fun AmAiApp(
             SettingsScreen(
               preferences = prefs,
               permissions = permissions,
-              licenseStatus = licenseStatus,
               usingGoogleTts = usingGoogleTts,
               voiceEngineStatus = voiceEngineStatus,
               appUpdateState = appUpdateState,
+              availableUpdateSummary = availableUpdateSummary,
               onSaveIdentity = vm::updateIdentity,
               onVerifyAndSaveApiKey = vm::verifyAndSaveUserApiKey,
+              onSaveElevenLabsSettings = vm::saveElevenLabsSettings,
               onConfirmCustomVoiceKey = vm::confirmCustomVoiceApiKey,
-              onRevertToLocalVoice = vm::revertToLocalVoice,
+              onRetryElevenLabs = vm::retryElevenLabsVoice,
+              onApproveDeviceFallbackVoice = vm::approveTemporaryDeviceVoice,
               onSelectMood = vm::updateMood,
               onUpdateVoiceLanguage = vm::updateVoiceLanguage,
               onUpdateTts = vm::updateTtsSettings,
@@ -604,16 +600,14 @@ fun AmAiApp(
               onToggleBackgroundService = vm::setBackgroundServiceEnabled,
               onToggleFloatingOverlay = vm::setFloatingOverlayEnabled,
               onToggleWakePhrase = vm::setWakePhraseEnabled,
-              onActivateLicense = vm::activateLicenseKey,
+              onUpdateWakePhrase = vm::updateWakePhrase,
               onCheckUpdates = vm::checkForUpdates,
+              onOpenAvailableUpdate = vm::openAvailableUpdateSheet,
               onStartUpdateInstall = vm::startUpdateSheetInstall,
-              onCompleteReadyInstall = {
-                vm.completeReadyInstall { url ->
-                  if (url.startsWith("https://")) {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
-                  }
-                }
-              },
+              onCancelApkDownload = vm::cancelApkDownload,
+              onInstallDownloadedApk = vm::installDownloadedUpdate,
+              onOpenUnknownSourcesSettings = vm::openUnknownSourcesPermission,
+              onCompleteReadyInstall = vm::completeReadyInstall,
               onDismissUpdateSheet = vm::dismissUpdateSheet,
               onSaveGithubRepo = vm::saveGithubRepoSlug,
               onRefreshPermissions = vm::refreshDeviceStatus,
@@ -647,130 +641,6 @@ fun AmAiApp(
       onDismiss = { showNotifDialog = false },
     )
   }
-
-  if (showActivateDialog) {
-    ActivateLicenseDialog(
-      deviceUid = prefs.deviceUid,
-      onActivateKey = vm::activateLicenseKey,
-      onDismiss = { showActivateDialog = false },
-    )
-  }
-}
-
-@Composable
-private fun ActivateLicenseDialog(
-  deviceUid: String,
-  onActivateKey: (String, (Boolean, String) -> Unit) -> Unit,
-  onDismiss: () -> Unit,
-) {
-  val context = LocalContext.current
-  var keyInput by remember { mutableStateOf("") }
-  var feedback by remember { mutableStateOf<String?>(null) }
-  var isSuccess by remember { mutableStateOf(false) }
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = ObsidianSurface,
-    title = {
-      Row(verticalAlignment = Alignment.CenterVertically) {
-        Icon(Icons.Filled.VerifiedUser, contentDescription = null, tint = SkyCyan, modifier = Modifier.size(22.dp))
-        Spacer(modifier = Modifier.width(8.dp))
-        Text("Activate AM AI", color = Color.White, fontWeight = FontWeight.Bold)
-      }
-    },
-    text = {
-      Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-          text = "Share your unique Device UID with the admin to receive your device-bound activation key.",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Surface(
-          shape = RoundedCornerShape(12.dp),
-          color = ObsidianBg,
-          border = BorderStroke(1.dp, ObsidianOutline),
-          modifier = Modifier.fillMaxWidth(),
-        ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-          ) {
-            Column(modifier = Modifier.weight(1f)) {
-              Text("DEVICE UID", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-              Text(deviceUid.ifBlank { "Generating…" }, style = MaterialTheme.typography.titleSmall, color = SkyCyan, fontWeight = FontWeight.Bold)
-            }
-            IconButton(
-              onClick = {
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("AM AI Device UID", deviceUid))
-                feedback = "Copied Device UID."
-                isSuccess = true
-              },
-            ) {
-              Icon(Icons.Filled.ContentCopy, contentDescription = "Copy Device UID", tint = SkyCyan)
-            }
-          }
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = keyInput,
-            onValueChange = {
-              keyInput = it
-              feedback = null
-            },
-            placeholder = { Text("AM-XXXX-XXXX-XXXXXX") },
-            singleLine = true,
-            colors =
-              OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = NeonCyan,
-                unfocusedBorderColor = ObsidianOutline,
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-              ),
-            modifier = Modifier.weight(1f).testTag("activate_dialog_key_input"),
-          )
-          OutlinedButton(
-            onClick = {
-              val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-              val pasted = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-              if (pasted.isNotEmpty()) keyInput = pasted
-            },
-            border = BorderStroke(1.dp, ObsidianOutline),
-          ) {
-            Icon(Icons.Filled.ContentPaste, contentDescription = "Paste key", tint = SkyCyan, modifier = Modifier.size(18.dp))
-          }
-        }
-
-        if (!feedback.isNullOrBlank()) {
-          Text(
-            text = feedback.orEmpty(),
-            style = MaterialTheme.typography.bodySmall,
-            color = if (isSuccess) EmeraldAccent else CrimsonAlert,
-          )
-        }
-      }
-    },
-    confirmButton = {
-      Button(
-        onClick = {
-          onActivateKey(keyInput) { ok, msg ->
-            isSuccess = ok
-            feedback = msg
-            if (ok) onDismiss()
-          }
-        },
-        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-        modifier = Modifier.testTag("activate_dialog_confirm_button"),
-      ) {
-        Text("Activate")
-      }
-    },
-    dismissButton = {
-      TextButton(onClick = onDismiss) { Text("Close", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-    },
-  )
 }
 
 @Composable
@@ -794,7 +664,7 @@ private fun NotificationsDialog(
       ) {
         if (!enabled) {
           Text(
-            text = "Enable Notification Access so AM AI can read WhatsApp messages and incoming alerts aloud.",
+            text = "Enable Notification Access so AMY AI can read WhatsApp messages and incoming alerts aloud.",
             style = MaterialTheme.typography.bodySmall,
             color = AmberTrial,
           )

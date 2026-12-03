@@ -32,6 +32,7 @@ data class GitHubReleaseInfo(
   val apkAssetName: String,
   val apkSizeBytes: Long = 0L,
   val publishedAt: String = "",
+  val apkSha256: String = "",
 )
 
 data class GitHubCommitInfo(
@@ -202,9 +203,16 @@ object FeatureUpdateManager {
     }.getOrNull()
   }
 
-  fun extractBuildVersionCode(tagName: String): Long? {
+  fun extractBuildVersionCode(tagName: String, assetName: String = ""): Long? {
     val match = Regex("""debug-apk-build-(\d+)(?:-\d+)?""", RegexOption.IGNORE_CASE).find(tagName.trim())
-    val runNum = match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: return null
+    val runNum =
+      match?.groupValues?.getOrNull(1)?.toLongOrNull()
+        ?: Regex("""-debug-build-(\d+)\.apk$""", RegexOption.IGNORE_CASE)
+          .find(assetName.trim())
+          ?.groupValues
+          ?.getOrNull(1)
+          ?.toLongOrNull()
+        ?: return null
     return runNum + 1L
   }
 
@@ -263,7 +271,12 @@ object FeatureUpdateManager {
             !line.startsWith("http://", ignoreCase = true) &&
             !line.startsWith("https://", ignoreCase = true) &&
             !line.equals("What's Changed", ignoreCase = true) &&
-            !line.startsWith("Full Changelog", ignoreCase = true)
+            !line.startsWith("Full Changelog", ignoreCase = true) &&
+            !line.startsWith("APK SHA-256:", ignoreCase = true) &&
+            !line.startsWith("GitHub Actions Run Attempt:", ignoreCase = true) &&
+            !line.startsWith("Signing: Signed only", ignoreCase = true) &&
+            !line.startsWith("Purpose: Intended for testing", ignoreCase = true) &&
+            !line.equals("Automatically generated debug APK built by GitHub Actions.", ignoreCase = true)
         }
         .take(5)
         .forEach { bullets.add(it) }
@@ -285,11 +298,27 @@ object FeatureUpdateManager {
 
   private fun fetchLatestGithubRelease(slug: String): GitHubReleaseInfo? {
     val latest = fetchGithubReleaseFromEndpoint("https://api.github.com/repos/$slug/releases/latest")
-    if (latest != null) return latest
-    val listBody = fetchGithubJsonOrNull("https://api.github.com/repos/$slug/releases?per_page=1") ?: return null
-    val arr = runCatching { JSONArray(listBody) }.getOrNull() ?: return null
-    val first = arr.optJSONObject(0) ?: return null
-    return parseGithubLatestRelease(first.toString())
+    if (latest != null && latest.apkDownloadUrl.startsWith("https://")) {
+      return latest
+    }
+    val listBody = fetchGithubJsonOrNull("https://api.github.com/repos/$slug/releases?per_page=10")
+    val parsedFromList = listBody?.let { parseLatestApkReleaseFromArray(it) }
+    return parsedFromList ?: latest
+  }
+
+  fun parseLatestApkReleaseFromArray(jsonText: String): GitHubReleaseInfo? {
+    val arr = runCatching { JSONArray(jsonText) }.getOrNull() ?: return null
+    var firstNonDraft: GitHubReleaseInfo? = null
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      if (obj.optBoolean("draft", false)) continue
+      val parsed = parseGithubLatestRelease(obj.toString()) ?: continue
+      if (firstNonDraft == null) firstNonDraft = parsed
+      if (parsed.apkDownloadUrl.startsWith("https://")) {
+        return parsed
+      }
+    }
+    return firstNonDraft
   }
 
   private fun fetchGithubReleaseFromEndpoint(apiUrl: String): GitHubReleaseInfo? {
@@ -406,6 +435,8 @@ object FeatureUpdateManager {
         break
       }
     }
+    val shaMatch = Regex("""sha-?256\s*[:=]\s*([A-Fa-f0-9]{64})""", RegexOption.IGNORE_CASE).find(notes)
+    val apkSha256 = shaMatch?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
     return GitHubReleaseInfo(
       tagName = tag,
       title = title,
@@ -415,6 +446,7 @@ object FeatureUpdateManager {
       apkAssetName = apkName,
       apkSizeBytes = apkSize,
       publishedAt = publishedAt,
+      apkSha256 = apkSha256,
     )
   }
 

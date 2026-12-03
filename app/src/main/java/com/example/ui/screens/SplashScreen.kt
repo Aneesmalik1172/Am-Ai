@@ -132,7 +132,7 @@ fun SplashScreen(modifier: Modifier = Modifier) {
         )
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-          text = "AM AI",
+          text = "AMY AI",
           style =
             TextStyle(
               fontSize = 40.sp,
@@ -145,7 +145,7 @@ fun SplashScreen(modifier: Modifier = Modifier) {
           Box(modifier = Modifier.width(16.dp).height(1.dp).background(Color.White.copy(alpha = 0.25f)))
           Spacer(modifier = Modifier.width(8.dp))
           Text(
-            text = "Your AI Assistant",
+            text = "Personal AI Agent",
             style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onBackground,
           )
@@ -169,7 +169,7 @@ fun SplashScreen(modifier: Modifier = Modifier) {
     }
 
     Text(
-      text = "AM AI · Personal Assistant",
+      text = "AMY AI · Personal Assistant",
       style = MaterialTheme.typography.labelSmall,
       color = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp),

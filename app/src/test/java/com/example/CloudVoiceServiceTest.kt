@@ -26,11 +26,20 @@ class CloudVoiceServiceTest {
   }
 
   @Test
-  fun `default voice engine status uses local tts without fallback`() {
+  fun `default voice engine status uses ElevenLabs primary voice without silent fallback`() {
     val status = VoiceEngineStatus()
-    assertEquals(ActiveVoiceEngineMode.LOCAL_TTS, status.mode)
-    assertEquals(VoiceProvider.LOCAL_DEFAULT, status.configuredProvider)
+    assertEquals(ActiveVoiceEngineMode.ELEVENLABS_PRIMARY, status.mode)
+    assertEquals(VoiceProvider.ELEVENLABS, status.configuredProvider)
+    assertEquals(CloudVoiceService.DEFAULT_ELEVENLABS_VOICE_ID, status.activeVoiceId)
+    assertEquals("Rcmg1zp5qDXiFDjD2zzR", status.activeVoiceId)
     assertFalse(status.fallbackActive)
+    assertFalse(status.userApprovedDeviceFallback)
     assertNull(status.fallbackReason)
+  }
+
+  @Test
+  fun `redacts api key secrets from error messages`() {
+    val sanitized = CloudVoiceService.redactKey("Failed with key sk_secret_123456", "sk_secret_123456")
+    assertEquals("Failed with key [REDACTED]", sanitized)
   }
 }
