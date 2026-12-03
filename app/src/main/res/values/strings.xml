@@ -16,6 +16,8 @@
     <string name="fg_channel_desc">Keeps AMY AI continuous voice, wake word, and app automation active in the background</string>
     <string name="fg_notification_title">AMY AI is active</string>
     <string name="fg_notification_text">Listening &amp; ready for background tasks</string>
+    <string name="fg_action_listen">Talk / Listen</string>
+    <string name="fg_action_pause">Pause Mic</string>
     <string name="fg_action_open">Open AMY AI</string>
     <string name="fg_action_stop">Stop</string>
     <string name="ask_anything_hint">Ask AMY anything...</string>

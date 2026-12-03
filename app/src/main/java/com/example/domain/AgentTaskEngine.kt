@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import com.example.data.GeminiAssistantService
+import com.example.data.VoiceLanguage
 import com.example.service.AmAccessibilityService
 import com.example.service.DeviceCommandExecutor
 import kotlinx.coroutines.CancellationException
@@ -50,20 +51,48 @@ class AgentTaskEngine(
   private var activeJob: Job? = null
   private var activeGoal: String = ""
   private var activeApiKey: String = ""
+  private var activeLanguage: VoiceLanguage = VoiceLanguage.URDU
   private var history: MutableList<String> = mutableListOf()
   private var activeScope: CoroutineScope? = null
   private var onSpeakUpdate: ((String) -> Unit)? = null
   private var onTaskFinished: ((goal: String, summary: String, success: Boolean) -> Unit)? = null
 
   fun looksLikeAutomationGoal(rawInput: String): Boolean {
-    val lower = rawInput.trim().lowercase()
+    val text = rawInput.trim()
+    val lower = text.lowercase()
     if (lower.isEmpty()) return false
+
     val hasAppVerb =
-      Regex("""\b(open|launch|search|tap|click|press|scroll|type|write|send|download|check|turn|enable|disable|find|copy|paste|kholo|khol|chala|bhejo|likho|dhundo)\b""")
-        .containsMatchIn(lower)
+      Regex(
+        """\b(open|launch|search|tap|click|press|scroll|type|write|send|download|check|turn|enable|disable|find|copy|paste|play|watch|select|kholo|khol|chala|chalao|bhejo|likho|dhundo|dabao|dekho|parho)\b""",
+      ).containsMatchIn(lower) ||
+        text.contains("کھول") ||
+        text.contains("چلا") ||
+        text.contains("سرچ") ||
+        text.contains("لکھ") ||
+        text.contains("بھیج") ||
+        text.contains("ڈھونڈ") ||
+        text.contains("کلک") ||
+        text.contains("اوپن") ||
+        text.contains("دبا")
+
     val hasConnectorOrUiContext =
-      Regex("""\b(and\s+then|and|then|aur|phir|karke|inside|in\s+app|screen|button|menu|setting|chat|video)\b""")
-        .containsMatchIn(lower) || lower.contains("کر کے") || lower.contains("اور")
+      Regex(
+        """\b(and\s+then|and|then|aur|phir|karke|kar\s+ke|kar\s+k|uske\s+baad|inside|in\s+app|on\s+youtube|on\s+whatsapp|in\s+whatsapp|in\s+chrome|in\s+settings|screen|button|menu|setting|chat|video|status|reel|shorts|mein\s+ja|ja\s+kar|par|pe)\b""",
+      ).containsMatchIn(lower) ||
+        text.contains("کر کے") ||
+        text.contains("کرکے") ||
+        text.contains("اور") ||
+        text.contains("پھر") ||
+        text.contains("جا کر") ||
+        text.contains("اس کے بعد") ||
+        text.contains("میں") ||
+        text.contains("پر") ||
+        text.contains("بٹن") ||
+        text.contains("اسکرین") ||
+        text.contains("ویڈیو") ||
+        text.contains("چیٹ")
+
     return hasAppVerb && hasConnectorOrUiContext
   }
 
@@ -95,6 +124,7 @@ class AgentTaskEngine(
     scope: CoroutineScope,
     goal: String,
     userApiKey: String,
+    voiceLanguage: VoiceLanguage = VoiceLanguage.URDU,
     onSpeak: (String) -> Unit,
     onFinished: (goal: String, summary: String, success: Boolean) -> Unit,
   ) {
@@ -102,6 +132,7 @@ class AgentTaskEngine(
     activeScope = scope
     activeGoal = goal.trim()
     activeApiKey = userApiKey.trim()
+    activeLanguage = voiceLanguage
     history = mutableListOf()
     onSpeakUpdate = onSpeak
     onTaskFinished = onFinished
@@ -112,7 +143,7 @@ class AgentTaskEngine(
         isRunning = true,
         planSteps = listOf("Understanding goal and inspecting device state"),
         currentStepNumber = 0,
-        maxSteps = 10,
+        maxSteps = 12,
         stepHistory = emptyList(),
         statusMessage = "Planning steps for: $activeGoal",
         pendingConfirmation = null,
@@ -153,7 +184,7 @@ class AgentTaskEngine(
           val actionOutcome = executeAgentDecision(decision, confirmed = true)
           history.add("Step ${pending.stepIndex} (Confirmed): ${decision.actionType} ${decision.target} -> $actionOutcome")
           _state.value = _state.value.copy(stepHistory = history.toList())
-          delay(900L)
+          delay(1000L)
           runStepLoop(startStep = pending.stepIndex + 1)
         } catch (e: CancellationException) {
           throw e
@@ -187,7 +218,7 @@ class AgentTaskEngine(
   }
 
   private suspend fun runStepLoop(startStep: Int) {
-    val maxSteps = 10
+    val maxSteps = 12
     val svc = AmAccessibilityService.instance
     if (svc == null) {
       try {
@@ -196,10 +227,13 @@ class AgentTaskEngine(
         )
       } catch (_: Exception) {
       }
-      finishWithOutcome(
-        "Accessibility Control is currently disabled, so I cannot read or interact with other app screens yet. I opened Accessibility Settings — please enable AMY AI and try again.",
-        success = false,
-      )
+      val msg =
+        if (activeLanguage == VoiceLanguage.URDU) {
+          "ایکسیسبیلٹی کنٹرول بند ہے، اس لیے میں دوسری ایپس کے اندر کام نہیں کر سکتی۔ میں نے ایکسیسبیلٹی سیٹنگز کھول دی ہیں، براہِ کرم ایمی اے آئی کو آن کریں۔"
+        } else {
+          "Accessibility Control is currently disabled, so I cannot read or interact with other app screens yet. I opened Accessibility Settings — please enable AMY AI and try again."
+        }
+      finishWithOutcome(msg, success = false)
       return
     }
 
@@ -217,120 +251,137 @@ class AgentTaskEngine(
       for (step in startStep..maxSteps) {
         val snapshot = withContext(Dispatchers.Main) { svc.captureScreenSnapshot() }
         if (snapshot?.isProtected == true) {
-          finishWithOutcome(
-            "Stopped because a protected lock screen, password, or biometric prompt is active. Please unlock it yourself for security.",
-            success = false,
-          )
+          val lockMsg =
+            if (activeLanguage == VoiceLanguage.URDU) {
+              "حفاظت کے لیے کام روک دیا گیا ہے کیونکہ اسکرین لاک یا پاس ورڈ کھلا ہے۔ براہِ کرم خود ان لاک کریں۔"
+            } else {
+              "Stopped because a protected lock screen, password, or biometric prompt is active. Please unlock it yourself for security."
+            }
+          finishWithOutcome(lockMsg, success = false)
           return
         }
 
+        val screenBitmap =
+          runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 720) }.getOrNull()
         val screenText = snapshot?.toPromptText() ?: "Unable to inspect current window."
-        val decision =
-          aiService.planNextAgentStep(
-            userGoal = activeGoal,
-            installedAppsSummary = installedApps,
-            screenSummary = screenText,
-            stepHistory = history,
-            stepNumber = step,
-            maxSteps = maxSteps,
-            userApiKey = activeApiKey,
-          )
+        try {
+          val decision =
+            aiService.planNextAgentStep(
+              userGoal = activeGoal,
+              installedAppsSummary = installedApps,
+              screenSummary = screenText,
+              stepHistory = history,
+              stepNumber = step,
+              maxSteps = maxSteps,
+              userApiKey = activeApiKey,
+              screenBitmap = screenBitmap,
+              voiceLanguage = activeLanguage,
+            )
 
-        val currentSteps =
-          if (decision.planSteps.isNotEmpty()) decision.planSteps else _state.value.planSteps
-        _state.value =
-          _state.value.copy(
-            isRunning = true,
-            planSteps = currentSteps,
-            currentStepNumber = step,
-            statusMessage = decision.thought.ifBlank { "Step $step: ${decision.actionType}" },
-          )
+          val currentSteps =
+            if (decision.planSteps.isNotEmpty()) decision.planSteps else _state.value.planSteps
+          _state.value =
+            _state.value.copy(
+              isRunning = true,
+              planSteps = currentSteps,
+              currentStepNumber = step,
+              statusMessage = decision.thought.ifBlank { "Step $step: ${decision.actionType}" },
+            )
 
-        when (decision.actionType) {
-          "COMPLETE" -> {
-            val summary =
-              decision.spokenUpdate.ifBlank { decision.thought }.ifBlank {
-                "Completed and verified: $activeGoal"
-              }
-            finishWithOutcome(summary, success = true)
-            return
+          when (decision.actionType) {
+            "COMPLETE" -> {
+              val summary =
+                decision.spokenUpdate.ifBlank { decision.thought }.ifBlank {
+                  "Completed and verified: $activeGoal"
+                }
+              finishWithOutcome(summary, success = true)
+              return
+            }
+            "FAIL" -> {
+              val summary =
+                decision.spokenUpdate.ifBlank { decision.thought }.ifBlank {
+                  "I could not complete \"$activeGoal\" safely on the current screen."
+                }
+              finishWithOutcome(summary, success = false)
+              return
+            }
+            "REQUEST_CONFIRMATION" -> {
+              val summary =
+                decision.confirmationSummary.ifBlank {
+                  "Confirm next step: ${decision.target} ${decision.textInput}".trim()
+                }
+              val spoken =
+                decision.spokenUpdate.ifBlank {
+                  "$summary. Should I proceed? Say confirm or cancel."
+                }
+              _state.value =
+                _state.value.copy(
+                  isRunning = false,
+                  statusMessage = "Waiting for confirmation",
+                  pendingConfirmation =
+                    PendingTaskConfirmation(
+                      title = "Confirm Action",
+                      summary = summary,
+                      spokenPrompt = spoken,
+                      agentStepDecision = decision,
+                      stepIndex = step,
+                    ),
+                )
+              onSpeakUpdate?.invoke(spoken)
+              return
+            }
           }
-          "FAIL" -> {
-            val summary =
-              decision.spokenUpdate.ifBlank { decision.thought }.ifBlank {
-                "I could not complete \"$activeGoal\" safely on the current screen."
-              }
-            finishWithOutcome(summary, success = false)
-            return
-          }
-          "REQUEST_CONFIRMATION" -> {
-            val summary =
-              decision.confirmationSummary.ifBlank {
-                "Confirm next step: ${decision.target} ${decision.textInput}".trim()
-              }
-            val spoken =
-              decision.spokenUpdate.ifBlank {
-                "$summary. Should I proceed? Say confirm or cancel."
-              }
+
+          val labelLower = "${decision.target} ${decision.textInput}".lowercase()
+          val guardSpec =
+            if (
+              decision.actionType in setOf("TAP_NODE", "TAP_ORDINAL") &&
+              Regex("""\b(send|place\s+order|pay\s+now|checkout|delete|uninstall|confirm\s+payment|call)\b""")
+                .containsMatchIn(labelLower) &&
+              history.none { it.contains("(Confirmed)") }
+            ) {
+              SafetyConfirmationSpec(
+                actionTitle = "Confirm Sensitive Tap",
+                detailSummary = "Tap \"${decision.target}\" on screen",
+                spokenPrompt = "I am ready to tap \"${decision.target}\". Please confirm if you want me to go ahead.",
+              )
+            } else {
+              DeviceCommandParser.detectSensitiveActionIntent("${decision.target} ${decision.textInput}")
+                ?.takeIf { history.none { h -> h.contains("(Confirmed)") } }
+            }
+
+          if (guardSpec != null) {
             _state.value =
               _state.value.copy(
                 isRunning = false,
                 statusMessage = "Waiting for confirmation",
                 pendingConfirmation =
                   PendingTaskConfirmation(
-                    title = "Confirm Action",
-                    summary = summary,
-                    spokenPrompt = spoken,
+                    title = guardSpec.actionTitle,
+                    summary = guardSpec.detailSummary,
+                    spokenPrompt = guardSpec.spokenPrompt,
                     agentStepDecision = decision,
                     stepIndex = step,
                   ),
               )
-            onSpeakUpdate?.invoke(spoken)
+            onSpeakUpdate?.invoke(guardSpec.spokenPrompt)
             return
           }
-        }
 
-        // Extra code-level safety guard even if model attempts TAP_NODE on sensitive send/pay/delete labels
-        val labelLower = "${decision.target} ${decision.textInput}".lowercase()
-        val guardSpec =
-          if (
-            decision.actionType in setOf("TAP_NODE", "TAP_ORDINAL") &&
-            Regex("""\b(send|place\s+order|pay\s+now|checkout|delete|uninstall|confirm\s+payment|call)\b""")
-              .containsMatchIn(labelLower) &&
-            history.none { it.contains("(Confirmed)") }
-          ) {
-            SafetyConfirmationSpec(
-              actionTitle = "Confirm Sensitive Tap",
-              detailSummary = "Tap \"${decision.target}\" on screen",
-              spokenPrompt = "I am ready to tap \"${decision.target}\". Please confirm if you want me to go ahead.",
-            )
+          val prevPackage = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
+          val outcome = executeAgentDecision(decision, confirmed = false)
+          history.add("Step $step: ${decision.actionType} target=\"${decision.target}\" -> $outcome")
+          _state.value = _state.value.copy(stepHistory = history.toList())
+
+          // Give newly launched apps / URLs time to open and render their foreground window cleanly
+          if (decision.actionType == "OPEN_APP" || decision.actionType == "OPEN_URL") {
+            waitForForegroundTransition(svc, prevPackage, maxWaitMs = 2600L)
           } else {
-            DeviceCommandParser.detectSensitiveActionIntent("${decision.target} ${decision.textInput}")
-              ?.takeIf { history.none { h -> h.contains("(Confirmed)") } }
+            delay(1050L)
           }
-
-        if (guardSpec != null) {
-          _state.value =
-            _state.value.copy(
-              isRunning = false,
-              statusMessage = "Waiting for confirmation",
-              pendingConfirmation =
-                PendingTaskConfirmation(
-                  title = guardSpec.actionTitle,
-                  summary = guardSpec.detailSummary,
-                  spokenPrompt = guardSpec.spokenPrompt,
-                  agentStepDecision = decision,
-                  stepIndex = step,
-                ),
-            )
-          onSpeakUpdate?.invoke(guardSpec.spokenPrompt)
-          return
+        } finally {
+          screenBitmap?.recycle()
         }
-
-        val outcome = executeAgentDecision(decision, confirmed = false)
-        history.add("Step $step: ${decision.actionType} target=\"${decision.target}\" -> $outcome")
-        _state.value = _state.value.copy(stepHistory = history.toList())
-        delay(950L)
       }
 
       finishWithOutcome(
@@ -344,6 +395,23 @@ class AgentTaskEngine(
         "Stopped automation due to an error: ${t.localizedMessage ?: "unknown failure"}",
         success = false,
       )
+    }
+  }
+
+  private suspend fun waitForForegroundTransition(
+    svc: AmAccessibilityService,
+    previousPkg: String,
+    maxWaitMs: Long,
+  ) {
+    delay(800L)
+    val deadline = System.currentTimeMillis() + (maxWaitMs - 800L).coerceAtLeast(400L)
+    while (System.currentTimeMillis() < deadline) {
+      val nowPkg = withContext(Dispatchers.Main) { svc.currentForegroundPackage() }
+      if (nowPkg.isNotBlank() && nowPkg != context.packageName && nowPkg != previousPkg) {
+        delay(550L)
+        return
+      }
+      delay(250L)
     }
   }
 

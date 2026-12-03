@@ -168,6 +168,8 @@ class GeminiAssistantService {
     batteryPercent: Int,
     executedActionNote: String?,
     userApiKey: String = "",
+    screenContextText: String? = null,
+    screenBitmap: Bitmap? = null,
   ): Flow<String> =
     flow {
       val cleanKey = userApiKey.trim()
@@ -214,21 +216,36 @@ class GeminiAssistantService {
           "No local hardware/app action was triggered this turn."
         }
 
+      val screenVisionGuidance =
+        if (!screenContextText.isNullOrBlank() || screenBitmap != null) {
+          "LIVE SCREEN VISION ACTIVE: You can directly see the user's active Android screen via the attached screenshot image and/or accessibility UI tree below. Read, translate, or explain what is shown on the screen accurately and directly without ever saying you cannot see the screen."
+        } else {
+          ""
+        }
+
+      val screenSection =
+        if (!screenContextText.isNullOrBlank()) {
+          "\nLive Screen UI Tree:\n$screenContextText"
+        } else {
+          ""
+        }
+
       val systemPrompt =
         """
         You are $assistantName, a human-like personal AI voice & device assistant for $userName.
         ACTIVE MOOD PERSONA (${mood.label}): ${mood.systemInstruction}
         You MUST embody the ${mood.label} persona strongly in your tone, warmth, and word choice on every reply.
         $langGuidance
+        $screenVisionGuidance
         Address the user as $userName naturally when appropriate.
-        Keep voice replies crisp and direct (1 to 3 flowing sentences unless asked for detail) so spoken responses start fast and sound natural.
+        Keep voice replies crisp and direct (1 to 3 flowing sentences unless asked for detail or reading screen content) so spoken responses start fast and sound natural.
         """.trimIndent()
 
       val userTurnPrompt =
         """
         [Live Context]
         Battery: $batteryPercent%
-        $actionContext
+        $actionContext$screenSection
         Saved Memories:
         $memorySummary
         Recent Notifications:
@@ -243,7 +260,7 @@ class GeminiAssistantService {
         apiKey = cleanKey,
         systemPrompt = systemPrompt,
         prompt = userTurnPrompt,
-        bitmap = null,
+        bitmap = screenBitmap,
         collector = this,
       )
     }.flowOn(Dispatchers.IO)
@@ -318,20 +335,36 @@ class GeminiAssistantService {
     stepNumber: Int,
     maxSteps: Int,
     userApiKey: String,
+    screenBitmap: Bitmap? = null,
+    voiceLanguage: VoiceLanguage = VoiceLanguage.URDU,
   ): AgentPlanStepDecision =
     withContext(Dispatchers.IO) {
       val cleanKey = userApiKey.trim()
       require(cleanKey.isNotBlank()) {
         "Add your AI API key in Settings so AMY can plan multi-step device actions."
       }
+      val spokenLangNote =
+        when (voiceLanguage) {
+          VoiceLanguage.URDU -> "Write confirmationSummary and spokenUpdate in natural Pakistani Urdu script (اردو)."
+          VoiceLanguage.HINDI -> "Write confirmationSummary and spokenUpdate in natural Hindi."
+          VoiceLanguage.ARABIC -> "Write confirmationSummary and spokenUpdate in natural Arabic."
+          else -> "Write confirmationSummary and spokenUpdate in warm, clear conversational language matching the user."
+        }
       val systemPrompt =
         """
         You are AMY AI's Android device automation planner for Mr AM.
-        Given the user's goal, installed apps, currently visible Android accessibility UI tree (with node indices like [#0], [#1]), and previous steps executed, choose the SINGLE NEXT STEP toward completing and verifying the task.
-        Follow this strict safety policy:
+        Given the user's goal, installed apps, currently visible Android accessibility UI tree (with node indices like [#0], [#1], labels, hints, and @(x,y) coordinates), optional live screenshot image, and previous steps executed, choose the SINGLE NEXT STEP toward completing and verifying the task inside the target app.
+        Execution guidelines:
+        - If the target app is not open yet (active package is com.example or launcher), use OPEN_APP first.
+        - To search or type inside an app when no [Input] field is open yet, first TAP_NODE on the Search button/icon/bar.
+        - Prefer node index strings (like "12") or exact visible labels for TAP_NODE.
+        - When typing into a search bar or chat input, use TYPE_TEXT with textInput and set submit=true when searching.
+        - Do NOT stop after merely opening an app unless the goal was only to open it; continue navigating, searching, tapping, reading, or completing all steps inside the app.
+        - Always verify on the next observation step that the requested outcome actually happened before returning COMPLETE.
+        Safety policy:
         - NEVER confirm or execute irreversible/sensitive actions automatically: sending WhatsApp/SMS messages, placing phone calls, deleting files/accounts, uninstalling apps, changing security settings, or making purchases/payments. Instead return actionType = "REQUEST_CONFIRMATION" right before the final send/call/delete/pay click with a clear confirmationSummary.
         - NEVER bypass lock screens, passwords, PINs, or biometric prompts. If a screen is protected, return actionType = "FAIL".
-        - Always verify on the next observation step that the action succeeded before returning COMPLETE.
+        $spokenLangNote
         Return ONLY valid JSON with these exact keys:
         {
           "thought": "brief reasoning",
@@ -362,9 +395,9 @@ class GeminiAssistantService {
 
       val rawJson =
         if (isOpenAiKey(cleanKey)) {
-          callOpenAiJson(cleanKey, systemPrompt, userPrompt)
+          callOpenAiJson(cleanKey, systemPrompt, userPrompt, screenBitmap)
         } else {
-          callGeminiJson(cleanKey, systemPrompt, userPrompt)
+          callGeminiJson(cleanKey, systemPrompt, userPrompt, screenBitmap)
         }
 
       parseAgentDecisionJson(rawJson)
@@ -400,8 +433,29 @@ class GeminiAssistantService {
     )
   }
 
-  private fun callGeminiJson(apiKey: String, systemPrompt: String, prompt: String): String {
-    val modelName = cachedGeminiModel
+  private fun callGeminiJson(
+    apiKey: String,
+    systemPrompt: String,
+    prompt: String,
+    bitmap: Bitmap? = null,
+  ): String {
+    val parts =
+      JSONArray().apply {
+        put(JSONObject().put("text", prompt))
+        if (bitmap != null) {
+          val baos = ByteArrayOutputStream()
+          bitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+          val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+          put(
+            JSONObject().put(
+              "inlineData",
+              JSONObject()
+                .put("mimeType", "image/jpeg")
+                .put("data", b64),
+            ),
+          )
+        }
+      }
     val payload =
       JSONObject()
         .put(
@@ -413,13 +467,63 @@ class GeminiAssistantService {
           JSONArray().put(
             JSONObject()
               .put("role", "user")
-              .put("parts", JSONArray().put(JSONObject().put("text", prompt))),
+              .put("parts", parts),
           ),
         )
         .put(
           "generationConfig",
           JSONObject().put("responseMimeType", "application/json"),
         )
+    val candidatesToTry = listOf(cachedGeminiModel)
+    var lastError: Exception? = null
+    for (candidate in candidatesToTry) {
+      val url = "$GEMINI_BASE_URL/models/$candidate:generateContent"
+      val conn =
+        (URL(url).openConnection() as HttpURLConnection).apply {
+          requestMethod = "POST"
+          doOutput = true
+          connectTimeout = 15_000
+          readTimeout = 25_000
+          setRequestProperty("Content-Type", "application/json")
+          setRequestProperty("x-goog-api-key", apiKey)
+        }
+      try {
+        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+          val err = readStreamSafe(conn.errorStream)
+          throw IllegalStateException("Planner error (HTTP $code): ${err.take(180)}")
+        }
+        val body = readStreamSafe(conn.inputStream)
+        val root = JSONObject(body)
+        return root
+          .optJSONArray("candidates")
+          ?.optJSONObject(0)
+          ?.optJSONObject("content")
+          ?.optJSONArray("parts")
+          ?.optJSONObject(0)
+          ?.optString("text")
+          .orEmpty()
+      } catch (e: Exception) {
+        lastError = e
+        val msg = e.message.orEmpty()
+        val missingModel = msg.contains("404") || msg.contains("not found", ignoreCase = true) || msg.contains("deprecated", ignoreCase = true)
+        if (missingModel) {
+          val fallbackModel = runCatching { discoverBestGeminiModel(apiKey) }.getOrNull()
+          if (!fallbackModel.isNullOrBlank() && fallbackModel != candidate) {
+            cachedGeminiModel = fallbackModel
+            return callGeminiJsonSingle(apiKey, fallbackModel, payload)
+          }
+        }
+        throw e
+      } finally {
+        conn.disconnect()
+      }
+    }
+    throw lastError ?: IllegalStateException("Planner error.")
+  }
+
+  private fun callGeminiJsonSingle(apiKey: String, modelName: String, payload: JSONObject): String {
     val url = "$GEMINI_BASE_URL/models/$modelName:generateContent"
     val conn =
       (URL(url).openConnection() as HttpURLConnection).apply {
@@ -438,8 +542,7 @@ class GeminiAssistantService {
         throw IllegalStateException("Planner error (HTTP $code): ${err.take(180)}")
       }
       val body = readStreamSafe(conn.inputStream)
-      val root = JSONObject(body)
-      return root
+      return JSONObject(body)
         .optJSONArray("candidates")
         ?.optJSONObject(0)
         ?.optJSONObject("content")
@@ -452,7 +555,28 @@ class GeminiAssistantService {
     }
   }
 
-  private fun callOpenAiJson(apiKey: String, systemPrompt: String, prompt: String): String {
+  private fun callOpenAiJson(
+    apiKey: String,
+    systemPrompt: String,
+    prompt: String,
+    bitmap: Bitmap? = null,
+  ): String {
+    val userContent: Any =
+      if (bitmap == null) {
+        prompt
+      } else {
+        val baos = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, 78, baos)
+        val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        JSONArray().apply {
+          put(JSONObject().put("type", "text").put("text", prompt))
+          put(
+            JSONObject()
+              .put("type", "image_url")
+              .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64")),
+          )
+        }
+      }
     val payload =
       JSONObject()
         .put("model", "gpt-4o-mini")
@@ -461,7 +585,7 @@ class GeminiAssistantService {
           "messages",
           JSONArray()
             .put(JSONObject().put("role", "system").put("content", systemPrompt))
-            .put(JSONObject().put("role", "user").put("content", prompt)),
+            .put(JSONObject().put("role", "user").put("content", userContent)),
         )
     val conn =
       (URL(OPENAI_CHAT_URL).openConnection() as HttpURLConnection).apply {

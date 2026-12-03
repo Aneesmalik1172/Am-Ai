@@ -170,6 +170,100 @@ object DeviceCommandParser {
     return Regex("""^$token(?:\s*,?\s*$token)*[.!۔]*$""").matches(lower)
   }
 
+  fun mentionsScreenContext(rawInput: String): Boolean {
+    val text = rawInput.trim()
+    if (text.isEmpty()) return false
+    val lower = text.lowercase()
+    return lower.contains("screen") ||
+      lower.contains("this page") ||
+      lower.contains("on my phone") ||
+      lower.contains("what does it say") ||
+      lower.contains("what is written here") ||
+      lower.contains("what's written here") ||
+      lower.contains("look at this") ||
+      lower.contains("see this") ||
+      lower.contains("read this") ||
+      lower.contains("yahan kya likha") ||
+      lower.contains("yahn kya likha") ||
+      lower.contains("yahan pe kya") ||
+      lower.contains("is mein kya likha") ||
+      lower.contains("isme kya likha") ||
+      lower.contains("ye kya likha") ||
+      lower.contains("yeh kya likha") ||
+      lower.contains("ye dekho") ||
+      lower.contains("yeh dekho") ||
+      text.contains("اسکرین") ||
+      text.contains("سکرین") ||
+      text.contains("یہاں کیا لکھ") ||
+      text.contains("یہ کیا لکھ") ||
+      text.contains("اس چیز کو دیکھو") ||
+      text.contains("اس میں کیا لکھ")
+  }
+
+  private fun isDirectScreenReadQuery(rawInput: String): Boolean {
+    val text = rawInput.trim()
+    val lower = text.lowercase()
+    if (
+      lower.contains("screen setting") ||
+        lower.contains("home screen") ||
+        lower.contains("brightness")
+    ) {
+      return false
+    }
+    return lower.contains("read screen") ||
+      lower.contains("read my screen") ||
+      lower.contains("what's on my screen") ||
+      lower.contains("what is on my screen") ||
+      lower.contains("what is on the screen") ||
+      lower.contains("what's on the screen") ||
+      lower.contains("look at my screen") ||
+      lower.contains("look at the screen") ||
+      lower.contains("see my screen") ||
+      lower.contains("see the screen") ||
+      lower.contains("what is written") ||
+      lower.contains("what's written") ||
+      lower.contains("what does it say") ||
+      lower.contains("screen par kya") ||
+      lower.contains("screen pe kya") ||
+      lower.contains("screen per kya") ||
+      lower.contains("screen dekho") ||
+      lower.contains("screen read") ||
+      lower.contains("yahan kya likha") ||
+      lower.contains("is mein kya likha") ||
+      lower.contains("ye kya likha") ||
+      lower.contains("yeh kya likha") ||
+      text.contains("اسکرین") ||
+      text.contains("سکرین") ||
+      text.contains("یہاں کیا لکھ") ||
+      text.contains("یہ کیا لکھ") ||
+      text.contains("اس چیز کو دیکھو")
+  }
+
+  private fun containsMultiStepAction(rawInput: String): Boolean {
+    val text = rawInput.trim()
+    val lower = text.lowercase()
+    val hasConnector =
+      Regex("""\b(and|then|aur|phir|karke|kar\s+ke|kar\s+k|uske\s+baad|ja\s+kar|jakar|mein\s+ja)\b""")
+        .containsMatchIn(lower) ||
+        text.contains("کر کے") ||
+        text.contains("کرکے") ||
+        text.contains("اور") ||
+        text.contains("پھر") ||
+        text.contains("جا کر")
+    if (!hasConnector) return false
+    return Regex(
+      """\b(search|play|type|write|send|tap|click|press|scroll|watch|check|find|select|open|download|copy|paste|likho|bhejo|dhundo|chala|chalao|dekho|parho)\b""",
+    ).containsMatchIn(lower) ||
+      text.contains("سرچ") ||
+      text.contains("لکھ") ||
+      text.contains("بھیج") ||
+      text.contains("چلا") ||
+      text.contains("دیکھ") ||
+      text.contains("ڈھونڈ") ||
+      text.contains("پڑھ") ||
+      text.contains("کلک")
+  }
+
   fun parse(rawInput: String): DeviceAction? = parseAll(rawInput).firstOrNull()
 
   fun parseAll(rawInput: String): List<DeviceAction> {
@@ -280,14 +374,7 @@ object DeviceCommandParser {
     }
 
     // 5. Accessibility screen reading, tapping, typing, scrolling, global nav
-    if (
-      lower.contains("read screen") ||
-        lower.contains("read my screen") ||
-        lower.contains("what's on my screen") ||
-        lower.contains("what is on my screen") ||
-        lower.contains("screen par kya") ||
-        lower.contains("screen read")
-    ) {
+    if (isDirectScreenReadQuery(text)) {
       return DeviceAction.ReadScreen
     }
 
@@ -523,22 +610,24 @@ object DeviceCommandParser {
       return DeviceAction.WebSearch(query = webSearch.groupValues[1].trim(), onYouTube = false)
     }
 
-    // 19. App launching (English, Roman Urdu, and Urdu script)
-    val openEn = Regex("""^(?:open|launch|start|kholo|کھولو|اوپن\s+کرو)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
-    if (openEn != null) {
-      val appTarget = openEn.groupValues[1].trim()
-      if (appTarget.equals("settings", ignoreCase = true) || appTarget.equals("system settings", ignoreCase = true) || appTarget.equals("android settings", ignoreCase = true)) {
-        return DeviceAction.OpenSystemPanel(SystemPanelType.SETTINGS_MAIN)
+    // 19. App launching (English, Roman Urdu, and Urdu script) — only when not a multi-step in-app goal
+    if (!containsMultiStepAction(text)) {
+      val openEn = Regex("""^(?:open|launch|start|kholo|کھولو|اوپن\s+کرو)\s+(.+)$""", RegexOption.IGNORE_CASE).find(text)
+      if (openEn != null) {
+        val appTarget = openEn.groupValues[1].trim()
+        if (appTarget.equals("settings", ignoreCase = true) || appTarget.equals("system settings", ignoreCase = true) || appTarget.equals("android settings", ignoreCase = true)) {
+          return DeviceAction.OpenSystemPanel(SystemPanelType.SETTINGS_MAIN)
+        }
+        return DeviceAction.OpenApp(appTarget)
       }
-      return DeviceAction.OpenApp(appTarget)
-    }
-    val openUr =
-      Regex(
-        """^(.+?)\s+(?:kholo|chalao|open\s+karo|khol\s+do|کھولو|کھولیں|کھول\s+دو|اوپن\s+کرو|اوپن\s+کریں|چلاؤ|چلائیں)$""",
-        RegexOption.IGNORE_CASE,
-      ).find(text)
-    if (openUr != null) {
-      return DeviceAction.OpenApp(openUr.groupValues[1].trim())
+      val openUr =
+        Regex(
+          """^(.+?)\s+(?:kholo|chalao|open\s+karo|khol\s+do|کھولو|کھولیں|کھول\s+دو|اوپن\s+کرو|اوپن\s+کریں|چلاؤ|چلائیں)$""",
+          RegexOption.IGNORE_CASE,
+        ).find(text)
+      if (openUr != null) {
+        return DeviceAction.OpenApp(openUr.groupValues[1].trim())
+      }
     }
 
     return null

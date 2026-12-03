@@ -40,14 +40,17 @@ import com.example.domain.AgentTaskState
 import com.example.domain.DeviceAction
 import com.example.domain.DeviceCommandParser
 import com.example.domain.SystemPanelType
+import com.example.service.AmAccessibilityService
 import com.example.service.ApkInstallEvent
 import com.example.service.ApkInstallReceiver
 import com.example.service.AssistantForegroundService
 import com.example.service.CloudVoiceService
 import com.example.service.DeviceCommandExecutor
+import com.example.service.OrbBackgroundPhase
 import com.example.service.VoiceController
 import com.example.service.VoiceEngineStatus
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
@@ -58,11 +61,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val TAG = "AssistantViewModel"
 
@@ -300,22 +305,63 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       }
     }
 
+    AssistantForegroundService.registerInteractionCallbacks(
+      onToggleListen = { handleBackgroundOrbToggle() },
+      onOpenApp = {
+        runCatching {
+          val launch =
+            Intent(appContext, com.example.MainActivity::class.java).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+          appContext.startActivity(launch)
+        }
+      },
+    )
+
     viewModelScope.launch {
-      agentTaskEngine.state.collect { state ->
-        if (state.isRunning && preferences.value.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
-          runCatching {
-            val intent =
-              Intent(appContext, AssistantForegroundService::class.java).apply {
-                action = AssistantForegroundService.ACTION_UPDATE_STATUS
-                putExtra(
-                  AssistantForegroundService.EXTRA_STATUS_TEXT,
-                  "Step ${state.currentStepNumber}/${state.maxSteps}: ${state.statusMessage}",
-                )
-              }
-            appContext.startService(intent)
-          }
+      combine(
+        voiceController.isListening,
+        voiceController.isSpeaking,
+        _isGenerating,
+        agentTaskEngine.state,
+      ) { listening, speaking, generating, taskState ->
+        when {
+          listening -> OrbBackgroundPhase.LISTENING to "Listening · Speak anytime"
+          speaking -> OrbBackgroundPhase.SPEAKING to "AMY AI is speaking…"
+          taskState.isRunning ->
+            OrbBackgroundPhase.WORKING to
+              "Step ${taskState.currentStepNumber}/${taskState.maxSteps}: ${taskState.statusMessage}"
+          generating -> OrbBackgroundPhase.WORKING to "Thinking…"
+          else -> OrbBackgroundPhase.IDLE to "Listening & ready in background"
+        }
+      }.distinctUntilChanged().collect { (phase, statusText) ->
+        if (preferences.value.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
+          AssistantForegroundService.updatePhase(appContext, phase, statusText)
         }
       }
+    }
+  }
+
+  private fun handleBackgroundOrbToggle() {
+    refreshDeviceStatus()
+    if (!_permissions.value.microphoneGranted) {
+      runCatching {
+        val launch =
+          Intent(appContext, com.example.MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(AssistantForegroundService.EXTRA_START_LISTENING, true)
+          }
+        appContext.startActivity(launch)
+      }
+      return
+    }
+    if (voiceController.isListening.value) {
+      stopVoiceCapture()
+      _statusBanner.value = "Mic paused"
+    } else {
+      voiceController.stopSpeaking()
+      handsFreeSessionActive = preferences.value.handsFreeAutoListen
+      startVoiceCapture(resetRetries = true)
     }
   }
 
@@ -694,6 +740,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       var shouldMoveToBackground = false
       var launchedExternalActivity = false
       var shouldPauseHandsFree = false
+      var screenContextText: String? = null
+      var screenBitmap: Bitmap? = null
 
       val matchedRoutine =
         routines.value.firstOrNull { r ->
@@ -734,12 +782,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             voiceStyle = prefs.ttsVoiceStyle,
             muted = prefs.ttsMuted,
             onDone = {
-              if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+              if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
                 startVoiceCapture()
               }
             },
             onBargeIn = {
-              if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+              if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
                 startVoiceCapture()
               }
             },
@@ -747,13 +795,33 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           return@launch
         }
 
-        // Route multi-step cross-app UI goals to AgentTaskEngine
-        val singleOpenOnly = parsedActions.singleOrNull() is DeviceAction.OpenApp
+        val hasGoToBackground = parsedActions.any { it is DeviceAction.GoToBackground }
+        val nonBgActions = parsedActions.filterNot { it is DeviceAction.GoToBackground }
+        val singleOpenOnly = nonBgActions.singleOrNull() is DeviceAction.OpenApp
         val routeToAgentEngine =
-          (parsedActions.isEmpty() || singleOpenOnly) &&
+          (nonBgActions.isEmpty() || singleOpenOnly) &&
             agentTaskEngine.looksLikeAutomationGoal(input)
 
         if (routeToAgentEngine) {
+          if (hasGoToBackground) {
+            prefsRepository.setBackgroundServiceEnabled(true)
+            if (_permissions.value.overlayGranted) {
+              prefsRepository.setFloatingOverlayEnabled(true)
+            }
+            AssistantForegroundService.syncService(
+              context = appContext,
+              enabled = true,
+              showOverlay = _permissions.value.overlayGranted,
+            )
+            _moveToBackgroundSignal.tryEmit(Unit)
+          } else if (prefs.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
+            AssistantForegroundService.syncService(
+              context = appContext,
+              enabled = true,
+              showOverlay = prefs.floatingOverlayEnabled && _permissions.value.overlayGranted,
+            )
+          }
+
           repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
           _streamingReply.value = null
           _isGenerating.value = false
@@ -762,6 +830,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             scope = viewModelScope,
             goal = input,
             userApiKey = prefs.userApiKey,
+            voiceLanguage = prefs.voiceLanguage,
             onSpeak = { prompt ->
               voiceController.speak(
                 text = prompt,
@@ -771,7 +840,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                 voiceStyle = prefs.ttsVoiceStyle,
                 muted = prefs.ttsMuted,
                 onDone = {
-                  if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                  if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
                     startVoiceCapture()
                   }
                 },
@@ -793,12 +862,12 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
                   voiceStyle = prefs.ttsVoiceStyle,
                   muted = prefs.ttsMuted,
                   onDone = {
-                    if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                    if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
                       startVoiceCapture()
                     }
                   },
                   onBargeIn = {
-                    if (fromVoice && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
+                    if ((fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && _permissions.value.microphoneGranted) {
                       startVoiceCapture()
                     }
                   },
@@ -813,7 +882,29 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           noteList.add("Caution requested: ${sensitiveIntent.detailSummary}")
         }
 
+        val wantsScreenVision =
+          parsedActions.any { it is DeviceAction.ReadScreen } ||
+            DeviceCommandParser.mentionsScreenContext(input)
+
+        if (wantsScreenVision) {
+          val svc = AmAccessibilityService.instance
+          if (svc != null) {
+            val snapshot = withContext(Dispatchers.Main) { svc.captureScreenSnapshot(maxNodes = 150) }
+            if (snapshot?.isProtected == true) {
+              screenContextText = "PROTECTED SCREEN (lock screen, password field, or biometric prompt)."
+            } else {
+              screenContextText = snapshot?.toPromptText()
+              screenBitmap = runCatching { svc.captureScreenScreenshotBitmap(maxDimension = 960) }.getOrNull()
+            }
+            labelList.add("Screen Vision")
+            noteList.add("Captured live screen UI tree and visual screenshot.")
+          }
+        }
+
         for (parsedAction in parsedActions) {
+          if (parsedAction is DeviceAction.ReadScreen && AmAccessibilityService.instance != null) {
+            continue
+          }
           when (parsedAction) {
             is DeviceAction.RememberFact -> {
               repository.addMemory(
@@ -863,6 +954,13 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             is DeviceAction.SetTimer,
             is DeviceAction.AddCalendarEvent, -> {
               launchedExternalActivity = true
+              if (prefs.backgroundServiceEnabled && _permissions.value.microphoneGranted) {
+                AssistantForegroundService.syncService(
+                  context = appContext,
+                  enabled = true,
+                  showOverlay = prefs.floatingOverlayEnabled && _permissions.value.overlayGranted,
+                )
+              }
             }
             else -> Unit
           }
@@ -885,7 +983,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
       repository.addMessage(role = MessageRole.USER, text = input, actionLabel = "")
 
       val continueListening =
-        fromVoice && prefs.handsFreeAutoListen && !shouldPauseHandsFree
+        (fromVoice || handsFreeSessionActive) && prefs.handsFreeAutoListen && !shouldPauseHandsFree
       voiceController.beginStreamingSpeech(
         language = prefs.voiceLanguage,
         speed = prefs.ttsSpeed,
@@ -914,6 +1012,8 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
             batteryPercent = batteryStatus.value.percent,
             executedActionNote = actionNote,
             userApiKey = prefs.userApiKey,
+            screenContextText = screenContextText,
+            screenBitmap = screenBitmap,
           )
           .collect { accumulated ->
             buffer.clear()
@@ -963,6 +1063,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
           if (handsFreeSessionActive) startVoiceCapture()
         }
       } finally {
+        screenBitmap?.recycle()
         _streamingReply.value = null
         _isGenerating.value = false
         refreshDeviceStatus()
@@ -1759,6 +1860,7 @@ class AssistantViewModel(application: Application) : AndroidViewModel(applicatio
   }
 
   override fun onCleared() {
+    AssistantForegroundService.unregisterInteractionCallbacks()
     apkDownloadJob?.cancel()
     updatePollingJob?.cancel()
     voiceController.release()

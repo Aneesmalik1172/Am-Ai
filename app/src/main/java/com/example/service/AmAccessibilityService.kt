@@ -7,6 +7,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
@@ -14,11 +15,16 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import kotlin.coroutines.resume
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "AmAccessibilityService"
 
@@ -28,6 +34,7 @@ data class UiNodeSnapshot(
   val roleTag: String,
   val text: String,
   val contentDescription: String,
+  val hintText: String,
   val viewIdResourceName: String,
   val bounds: Rect,
   val clickable: Boolean,
@@ -46,16 +53,20 @@ data class ScreenSnapshot(
       return "PROTECTED SCREEN (lock screen, password field, or biometric/secure window active)."
     }
     if (nodes.isEmpty()) {
-      return "Active package: $packageName. No readable visible UI nodes found."
+      return "Active package: $packageName. No readable accessibility UI nodes found (screen may contain graphics, video, or web canvas — inspect screenshot if available)."
     }
     val sb = StringBuilder("Active package: $packageName\n")
     for (n in nodes) {
       val label =
         buildString {
           if (n.text.isNotBlank()) append(n.text)
-          if (n.contentDescription.isNotBlank() && n.contentDescription != n.text) {
-            if (isNotEmpty()) append(" | desc: ")
-            append(n.contentDescription)
+          if (n.hintText.isNotBlank() && n.hintText != n.text) {
+            if (isNotEmpty()) append(" | ")
+            append("hint: ${n.hintText}")
+          }
+          if (n.contentDescription.isNotBlank() && n.contentDescription != n.text && n.contentDescription != n.hintText) {
+            if (isNotEmpty()) append(" | ")
+            append("desc: ${n.contentDescription}")
           }
           if (isEmpty() && n.viewIdResourceName.isNotBlank()) {
             append(n.viewIdResourceName.substringAfterLast('/'))
@@ -67,7 +78,7 @@ data class ScreenSnapshot(
           false -> " (unchecked)"
           null -> ""
         }
-      sb.append("[#${n.index}] ${n.roleTag} $label$stateNote\n")
+      sb.append("[#${n.index}] ${n.roleTag} $label$stateNote @(${n.bounds.centerX()},${n.bounds.centerY()})\n")
     }
     return sb.toString().trim()
   }
@@ -101,22 +112,73 @@ class AmAccessibilityService : AccessibilityService() {
     super.onDestroy()
   }
 
+  fun currentForegroundPackage(): String {
+    val activeRootPkg = rootInActiveWindow?.packageName?.toString()?.trim().orEmpty()
+    if (activeRootPkg.isNotEmpty()) return activeRootPkg
+    val appWindowPkg =
+      windows
+        ?.firstOrNull { w ->
+          w.type == AccessibilityWindowInfo.TYPE_APPLICATION && w.root != null
+        }
+        ?.root
+        ?.packageName
+        ?.toString()
+        ?.trim()
+        .orEmpty()
+    return appWindowPkg.ifBlank { _activePackage.value }
+  }
+
+  private fun collectInteractiveRoots(): List<AccessibilityNodeInfo> {
+    val roots = mutableListOf<AccessibilityNodeInfo>()
+    val seenIds = mutableSetOf<Int>()
+
+    rootInActiveWindow?.let { activeRoot ->
+      roots.add(activeRoot)
+      seenIds.add(activeRoot.windowId)
+    }
+
+    val allWindows =
+      try {
+        windows.orEmpty()
+      } catch (_: Exception) {
+        emptyList()
+      }
+    for (win in allWindows) {
+      if (win.id in seenIds) continue
+      val isAppOrDialog =
+        win.type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+          win.type == AccessibilityWindowInfo.TYPE_SYSTEM
+      if (!isAppOrDialog) continue
+      val winRoot = win.root ?: continue
+      val winPkg = winRoot.packageName?.toString().orEmpty()
+      if (win.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY && winPkg == packageName) continue
+      roots.add(winRoot)
+      seenIds.add(win.id)
+    }
+    return roots
+  }
+
   fun isProtectedScreen(): Boolean {
     val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
     if (km?.isKeyguardLocked == true) return true
-    val root = rootInActiveWindow ?: return false
-    val pkg = root.packageName?.toString().orEmpty()
-    if (pkg.contains("biometric", ignoreCase = true)) return true
-    var hasFocusedPassword = false
-    traverseNodes(root) { node ->
-      if (node.isPassword && (node.isFocused || node.isAccessibilityFocused)) {
-        hasFocusedPassword = true
+    val roots = collectInteractiveRoots()
+    for (root in roots) {
+      val pkg = root.packageName?.toString().orEmpty()
+      if (pkg.contains("biometric", ignoreCase = true) || pkg.contains("keyguard", ignoreCase = true)) {
+        return true
       }
+      var hasFocusedPassword = false
+      traverseNodes(root) { node ->
+        if (node.isPassword && (node.isFocused || node.isAccessibilityFocused)) {
+          hasFocusedPassword = true
+        }
+      }
+      if (hasFocusedPassword) return true
     }
-    return hasFocusedPassword
+    return false
   }
 
-  fun captureScreenSnapshot(maxNodes: Int = 120): ScreenSnapshot? {
+  fun captureScreenSnapshot(maxNodes: Int = 150): ScreenSnapshot? {
     val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
     if (km?.isKeyguardLocked == true) {
       return ScreenSnapshot(
@@ -126,60 +188,72 @@ class AmAccessibilityService : AccessibilityService() {
       )
     }
 
-    val root = rootInActiveWindow ?: return null
-    val pkg = root.packageName?.toString().orEmpty().ifBlank { _activePackage.value }
-    var protectedScreen = pkg.contains("biometric", ignoreCase = true)
+    val roots = collectInteractiveRoots()
+    if (roots.isEmpty()) return null
+    val pkg =
+      roots.firstOrNull()?.packageName?.toString().orEmpty().ifBlank { _activePackage.value }
+    var protectedScreen =
+      pkg.contains("biometric", ignoreCase = true) || pkg.contains("keyguard", ignoreCase = true)
     val snapshots = mutableListOf<UiNodeSnapshot>()
     var idx = 0
 
-    traverseNodes(root) { node ->
-      if (snapshots.size >= maxNodes) return@traverseNodes
-      if (!node.isVisibleToUser) return@traverseNodes
-      if (node.isPassword && node.isFocused) {
-        protectedScreen = true
-      }
-
-      val text = node.text?.toString()?.trim().orEmpty().take(120)
-      val desc = node.contentDescription?.toString()?.trim().orEmpty().take(120)
-      val viewId = node.viewIdResourceName?.trim().orEmpty()
-      val isClickable = node.isClickable
-      val isEditable = node.isEditable
-      val isScrollable = node.isScrollable
-
-      val hasReadableIdentity = text.isNotEmpty() || desc.isNotEmpty() || isEditable
-      if (!hasReadableIdentity && !isClickable) return@traverseNodes
-
-      val bounds = Rect()
-      node.getBoundsInScreen(bounds)
-      if (bounds.width() <= 0 || bounds.height() <= 0) return@traverseNodes
-
-      val classSimple = node.className?.toString()?.substringAfterLast('.').orEmpty()
-      val roleTag =
-        when {
-          isEditable -> "[Input]"
-          node.isCheckable -> "[Switch]"
-          isClickable && classSimple.contains("Button", ignoreCase = true) -> "[Btn]"
-          isClickable -> "[Btn]"
-          isScrollable -> "[List]"
-          else -> "[Text]"
+    for (root in roots) {
+      if (snapshots.size >= maxNodes) break
+      traverseNodes(root) { node ->
+        if (snapshots.size >= maxNodes) return@traverseNodes
+        if (!node.isVisibleToUser) return@traverseNodes
+        if (node.isPassword && (node.isFocused || node.isAccessibilityFocused)) {
+          protectedScreen = true
         }
-      val checkedState = if (node.isCheckable) node.isChecked else null
 
-      snapshots.add(
-        UiNodeSnapshot(
-          index = idx++,
-          className = classSimple,
-          roleTag = roleTag,
-          text = if (node.isPassword) "[Password Field]" else text,
-          contentDescription = desc,
-          viewIdResourceName = viewId,
-          bounds = bounds,
-          clickable = isClickable,
-          editable = isEditable,
-          scrollable = isScrollable,
-          checked = checkedState,
-        ),
-      )
+        val text = node.text?.toString()?.trim().orEmpty().take(160)
+        val desc = node.contentDescription?.toString()?.trim().orEmpty().take(160)
+        val hint =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.trim().orEmpty().take(120)
+          } else {
+            ""
+          }
+        val viewId = node.viewIdResourceName?.trim().orEmpty()
+        val isClickable = node.isClickable
+        val isEditable = node.isEditable
+        val isScrollable = node.isScrollable
+
+        val hasReadableIdentity = text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || isEditable
+        if (!hasReadableIdentity && !isClickable) return@traverseNodes
+
+        val bounds = Rect()
+        node.getBoundsInScreen(bounds)
+        if (bounds.width() <= 0 || bounds.height() <= 0) return@traverseNodes
+
+        val classSimple = node.className?.toString()?.substringAfterLast('.').orEmpty()
+        val roleTag =
+          when {
+            isEditable -> "[Input]"
+            node.isCheckable -> "[Switch]"
+            isClickable -> "[Btn]"
+            isScrollable -> "[List]"
+            else -> "[Text]"
+          }
+        val checkedState = if (node.isCheckable) node.isChecked else null
+
+        snapshots.add(
+          UiNodeSnapshot(
+            index = idx++,
+            className = classSimple,
+            roleTag = roleTag,
+            text = if (node.isPassword) "[Password Field]" else text,
+            contentDescription = desc,
+            hintText = hint,
+            viewIdResourceName = viewId,
+            bounds = bounds,
+            clickable = isClickable,
+            editable = isEditable,
+            scrollable = isScrollable,
+            checked = checkedState,
+          ),
+        )
+      }
     }
 
     lastSnapshotNodes = snapshots
@@ -190,15 +264,80 @@ class AmAccessibilityService : AccessibilityService() {
     )
   }
 
-  fun readActiveScreenText(maxNodes: Int = 80): String {
+  suspend fun captureScreenScreenshotBitmap(maxDimension: Int = 960): Bitmap? {
+    if (isProtectedScreen()) return null
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+
+    return withTimeoutOrNull(3_500L) {
+      suspendCancellableCoroutine { cont ->
+        try {
+          takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+              override fun onSuccess(screenshot: ScreenshotResult) {
+                var rawHwBitmap: Bitmap? = null
+                var softBitmap: Bitmap? = null
+                try {
+                  val hwBuffer = screenshot.hardwareBuffer
+                  rawHwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, screenshot.colorSpace)
+                  hwBuffer.close()
+                  if (rawHwBitmap == null) {
+                    if (cont.isActive) cont.resume(null)
+                    return
+                  }
+                  softBitmap = rawHwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                  rawHwBitmap.recycle()
+                  rawHwBitmap = null
+                  if (softBitmap == null) {
+                    if (cont.isActive) cont.resume(null)
+                    return
+                  }
+                  val w = softBitmap.width
+                  val h = softBitmap.height
+                  val finalBitmap =
+                    if (maxOf(w, h) > maxDimension) {
+                      val scale = maxDimension.toFloat() / maxOf(w, h).toFloat()
+                      val scaledW = (w * scale).toInt().coerceAtLeast(1)
+                      val scaledH = (h * scale).toInt().coerceAtLeast(1)
+                      val scaled = Bitmap.createScaledBitmap(softBitmap, scaledW, scaledH, true)
+                      if (scaled !== softBitmap) softBitmap.recycle()
+                      scaled
+                    } else {
+                      softBitmap
+                    }
+                  if (cont.isActive) cont.resume(finalBitmap) else finalBitmap.recycle()
+                } catch (e: Throwable) {
+                  Log.w(TAG, "Screenshot processing failed: ${e.message}")
+                  rawHwBitmap?.recycle()
+                  softBitmap?.recycle()
+                  if (cont.isActive) cont.resume(null)
+                }
+              }
+
+              override fun onFailure(errorCode: Int) {
+                Log.w(TAG, "Accessibility takeScreenshot failed with code $errorCode")
+                if (cont.isActive) cont.resume(null)
+              }
+            },
+          )
+        } catch (t: Throwable) {
+          Log.w(TAG, "takeScreenshot exception: ${t.message}")
+          if (cont.isActive) cont.resume(null)
+        }
+      }
+    }
+  }
+
+  fun readActiveScreenText(maxNodes: Int = 140): String {
     val snapshot = captureScreenSnapshot(maxNodes) ?: return ""
     return snapshot.toPromptText()
   }
 
   fun tapNodeByIndex(index: Int): Boolean {
     val targetSnap = lastSnapshotNodes.firstOrNull { it.index == index } ?: return false
-    val root = rootInActiveWindow
-    if (root != null) {
+    val roots = collectInteractiveRoots()
+    for (root in roots) {
       var clicked = false
       traverseNodes(root) { node ->
         if (clicked || !node.isVisibleToUser) return@traverseNodes
@@ -225,17 +364,28 @@ class AmAccessibilityService : AccessibilityService() {
   fun tapByTextOrDesc(query: String, occurrenceIndex: Int = 0): Boolean {
     val cleanTarget = query.trim().lowercase()
     if (cleanTarget.isEmpty()) return false
-    val root = rootInActiveWindow ?: return false
+    val roots = collectInteractiveRoots()
+    if (roots.isEmpty()) return false
     val exactMatches = mutableListOf<AccessibilityNodeInfo>()
     val partialMatches = mutableListOf<AccessibilityNodeInfo>()
 
-    traverseNodes(root) { node ->
-      if (!node.isVisibleToUser) return@traverseNodes
-      val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
-      val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-      when {
-        text == cleanTarget || desc == cleanTarget -> exactMatches.add(node)
-        text.contains(cleanTarget) || desc.contains(cleanTarget) -> partialMatches.add(node)
+    for (root in roots) {
+      traverseNodes(root) { node ->
+        if (!node.isVisibleToUser) return@traverseNodes
+        val text = node.text?.toString()?.trim()?.lowercase().orEmpty()
+        val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
+        val hint =
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            node.hintText?.toString()?.trim()?.lowercase().orEmpty()
+          } else {
+            ""
+          }
+        val viewId = node.viewIdResourceName?.substringAfterLast('/')?.trim()?.lowercase().orEmpty()
+        when {
+          text == cleanTarget || desc == cleanTarget || hint == cleanTarget -> exactMatches.add(node)
+          text.contains(cleanTarget) || desc.contains(cleanTarget) || hint.contains(cleanTarget) || viewId.contains(cleanTarget) ->
+            partialMatches.add(node)
+        }
       }
     }
 
@@ -270,45 +420,55 @@ class AmAccessibilityService : AccessibilityService() {
     fieldHint: String = "",
     submitSearch: Boolean = false,
   ): Boolean {
-    val root = rootInActiveWindow ?: return false
+    val roots = collectInteractiveRoots()
+    if (roots.isEmpty()) return false
     val cleanHint = fieldHint.trim().lowercase()
 
     var targetNode: AccessibilityNodeInfo? = null
     if (cleanHint.isNotEmpty()) {
-      traverseNodes(root) { node ->
-        if (targetNode == null && node.isEditable && node.isVisibleToUser) {
-          val nodeText = node.text?.toString()?.lowercase().orEmpty()
-          val nodeDesc = node.contentDescription?.toString()?.lowercase().orEmpty()
-          val hintText =
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-              node.hintText?.toString()?.lowercase().orEmpty()
-            } else {
-              ""
+      for (root in roots) {
+        if (targetNode != null) break
+        traverseNodes(root) { node ->
+          if (targetNode == null && node.isEditable && node.isVisibleToUser) {
+            val nodeText = node.text?.toString()?.lowercase().orEmpty()
+            val nodeDesc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val hintText =
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.lowercase().orEmpty()
+              } else {
+                ""
+              }
+            val viewId = node.viewIdResourceName?.lowercase().orEmpty()
+            if (
+              nodeText.contains(cleanHint) ||
+                nodeDesc.contains(cleanHint) ||
+                hintText.contains(cleanHint) ||
+                viewId.contains(cleanHint)
+            ) {
+              targetNode = node
             }
-          val viewId = node.viewIdResourceName?.lowercase().orEmpty()
-          if (
-            nodeText.contains(cleanHint) ||
-              nodeDesc.contains(cleanHint) ||
-              hintText.contains(cleanHint) ||
-              viewId.contains(cleanHint)
-          ) {
-            targetNode = node
           }
         }
       }
     }
 
     if (targetNode == null) {
-      val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-      if (focused != null && focused.isEditable && focused.isVisibleToUser) {
-        targetNode = focused
+      for (root in roots) {
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isEditable && focused.isVisibleToUser) {
+          targetNode = focused
+          break
+        }
       }
     }
 
     if (targetNode == null) {
-      traverseNodes(root) { node ->
-        if (targetNode == null && node.isEditable && node.isVisibleToUser) {
-          targetNode = node
+      for (root in roots) {
+        if (targetNode != null) break
+        traverseNodes(root) { node ->
+          if (targetNode == null && node.isEditable && node.isVisibleToUser) {
+            targetNode = node
+          }
         }
       }
     }
@@ -316,6 +476,7 @@ class AmAccessibilityService : AccessibilityService() {
     val editable = targetNode ?: return false
     if (editable.isPassword) return false
 
+    editable.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
     val args =
       Bundle().apply {
@@ -331,7 +492,9 @@ class AmAccessibilityService : AccessibilityService() {
         submitted =
           tapByTextOrDesc("Send") ||
             tapByTextOrDesc("Search") ||
-            tapByTextOrDesc("Go")
+            tapByTextOrDesc("Go") ||
+            tapByTextOrDesc("Submit") ||
+            tapByTextOrDesc("Done")
       }
       return submitted || typed
     }
@@ -339,15 +502,18 @@ class AmAccessibilityService : AccessibilityService() {
   }
 
   fun copyTextFromScreen(query: String = ""): String? {
-    val root = rootInActiveWindow ?: return null
+    val roots = collectInteractiveRoots()
     val cleanQuery = query.trim().lowercase()
     var matchedText: String? = null
-    traverseNodes(root) { node ->
-      if (matchedText != null || !node.isVisibleToUser || node.isPassword) return@traverseNodes
-      val txt = node.text?.toString()?.trim().orEmpty()
-      if (txt.isEmpty()) return@traverseNodes
-      if (cleanQuery.isEmpty() || txt.lowercase().contains(cleanQuery)) {
-        matchedText = txt
+    for (root in roots) {
+      if (matchedText != null) break
+      traverseNodes(root) { node ->
+        if (matchedText != null || !node.isVisibleToUser || node.isPassword) return@traverseNodes
+        val txt = node.text?.toString()?.trim().orEmpty()
+        if (txt.isEmpty()) return@traverseNodes
+        if (cleanQuery.isEmpty() || txt.lowercase().contains(cleanQuery)) {
+          matchedText = txt
+        }
       }
     }
     val copied = matchedText ?: return null
@@ -361,10 +527,11 @@ class AmAccessibilityService : AccessibilityService() {
     val clipText =
       cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
     if (clipText.isEmpty()) return false
-    val root = rootInActiveWindow ?: return false
-    val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-    if (focused != null && focused.isEditable && !focused.isPassword) {
-      if (focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+    for (root in collectInteractiveRoots()) {
+      val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+      if (focused != null && focused.isEditable && !focused.isPassword) {
+        if (focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)) return true
+      }
     }
     return typeIntoField(clipText, submitSearch = false)
   }
@@ -372,15 +539,17 @@ class AmAccessibilityService : AccessibilityService() {
   fun scrollScreen(forward: Boolean): Boolean = scrollScreenWithFallback(forward)
 
   fun scrollScreenWithFallback(forward: Boolean): Boolean {
-    val root = rootInActiveWindow ?: return false
     var scrolled = false
-    traverseNodes(root) { node ->
-      if (!scrolled && node.isScrollable && node.isVisibleToUser) {
-        val action =
-          if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
-          else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        if (node.performAction(action)) {
-          scrolled = true
+    for (root in collectInteractiveRoots()) {
+      if (scrolled) break
+      traverseNodes(root) { node ->
+        if (!scrolled && node.isScrollable && node.isVisibleToUser) {
+          val action =
+            if (forward) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+          if (node.performAction(action)) {
+            scrolled = true
+          }
         }
       }
     }
@@ -424,7 +593,7 @@ class AmAccessibilityService : AccessibilityService() {
     val queue = ArrayDeque<AccessibilityNodeInfo>()
     queue.add(root)
     var visited = 0
-    while (queue.isNotEmpty() && visited < 450) {
+    while (queue.isNotEmpty() && visited < 550) {
       val current = queue.removeFirst()
       visited++
       visitor(current)

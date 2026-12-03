@@ -128,6 +128,26 @@ class DeviceCommandParserTest {
   }
 
   @Test
+  fun `parses Urdu, Roman Urdu, and English screen reading requests`() {
+    assertEquals(
+      DeviceAction.ReadScreen,
+      DeviceCommandParser.parse("اسکرین میں اس چیز کو دیکھو یہاں کیا لکھی ہوئی ہے"),
+    )
+    assertEquals(DeviceAction.ReadScreen, DeviceCommandParser.parse("Screen pe kya likha hai"))
+    assertEquals(DeviceAction.ReadScreen, DeviceCommandParser.parse("Look at my screen"))
+    assertEquals(DeviceAction.ReadScreen, DeviceCommandParser.parse("Yahan kya likha hai"))
+    assertTrue(DeviceCommandParser.mentionsScreenContext("اسکرین میں اس چیز کو دیکھو یہاں کیا لکھی ہوئی ہے"))
+    assertTrue(DeviceCommandParser.mentionsScreenContext("Translate what does it say on this page"))
+  }
+
+  @Test
+  fun `does not swallow multi-step in-app commands as plain OpenApp`() {
+    assertNull(DeviceCommandParser.parse("Open YouTube and search nasheed"))
+    assertNull(DeviceCommandParser.parse("YouTube khol kar naat chala do"))
+    assertNull(DeviceCommandParser.parse("واٹس ایپ کھول کر اسٹیٹس چیک کرو"))
+  }
+
+  @Test
   fun `returns null for open conversational chat`() {
     assertNull(DeviceCommandParser.parse("Explain quantum computing in simple words"))
   }
