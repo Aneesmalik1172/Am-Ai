@@ -54,22 +54,19 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Restore or create debug keystore
+      - name: Create temporary debug keystore
         shell: bash
         run: |
           set -euo pipefail
           KEYSTORE_PATH="./debug.keystore"
           if [ -f "$KEYSTORE_PATH" ]; then
             echo "Debug keystore already exists at $KEYSTORE_PATH."
-          elif [ -f "./debug.keystore.base64" ]; then
-            base64 -d ./debug.keystore.base64 > "$KEYSTORE_PATH"
-            echo "Restored persistent debug keystore from debug.keystore.base64."
           else
-            KEYTOOL_BIN="keytool"
-            if [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/keytool" ]; then
-              KEYTOOL_BIN="${JAVA_HOME}/bin/keytool"
+            if [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/keytool" ]; then
+              echo "::error::keytool from configured Java 17 installation was not found under JAVA_HOME."
+              exit 1
             fi
-            "$KEYTOOL_BIN" -genkeypair \
+            "${JAVA_HOME}/bin/keytool" -genkeypair \
               -v \
               -keystore "$KEYSTORE_PATH" \
               -storepass android \
@@ -82,10 +79,10 @@ jobs:
               -noprompt
           fi
           if [ ! -f "$KEYSTORE_PATH" ] || [ ! -s "$KEYSTORE_PATH" ]; then
-            echo "::error::Debug keystore could not be prepared at $KEYSTORE_PATH."
+            echo "::error::Temporary debug keystore could not be created at $KEYSTORE_PATH."
             exit 1
           fi
-          echo "Debug keystore verified."
+          echo "Temporary debug keystore is present."
 
       - name: Build debug APK
         env:
@@ -198,12 +195,16 @@ EOF
             --latest
 
       - name: Report APK download result
-        if: ${{ always() && steps.upload_artifact.outcome == 'success' }}
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          if [ "${{ steps.upload_artifact.outcome }}" != "success" ]; then
+            echo "::warning::Debug APK build or artifact upload did not complete successfully."
+            exit 0
+          fi
           RELEASE_TAG="debug-apk-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           RELEASE_TITLE="Debug APK Build #${GITHUB_RUN_NUMBER}"
           ASSET_NAME="${{ steps.prepare_release_asset.outputs.asset_name }}"
